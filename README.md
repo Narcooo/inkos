@@ -324,6 +324,18 @@ inkos short run \
 
 生成物会落在 `shorts/<故事名>/final/`，包含 `full.md`、`sales-package.md`、`cover-prompt.md`，配置封面服务后还会生成 `cover.png`。
 
+### 制作红果竖屏分集剧本
+
+在已配置文字模型的 InkOS 项目中运行。准备客户 brief（JSON，必填 `projectName`，可填 `targetEpisodes`、`episodeDuration`、`mustKeep`、`taboos`），以及原素材分析、全剧方案、本批分集细纲三份文本。
+
+```bash
+inkos short drama-write --brief brief.json --source-analysis source.md \
+  --series-outline series.md --episodes-outline episodes.md --episodes 2 \
+  --out delivery/script.md --json-out delivery/episodes.json --review-out delivery/review.md
+```
+
+默认写前 10 集。`--mechanisms` 可传入自备的参考机制笔记。`--review-out` 会调用审稿模型逐集评估可拍性、人物动机和集尾钩子。[分集制作提示词](packages/core/skills/inkos-script-writing/references/hongguo-episode-prompts.md)涵盖从原素材理解到按审稿意见重写的七个环节。
+
 ### 单独制作封面
 
 如果只想给已有标题或简介做封面，不需要重跑短篇正文，在 Studio 对话里直接说：

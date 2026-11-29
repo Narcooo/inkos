@@ -17,3 +17,5 @@ Apply this method when creating or revising a script.
 - Keep production constraints explicit and usable, but do not let budget shorthand flatten character logic or story coherence.
 - When a reveal depends on correcting a number, date, name or record, identify the mistaken value and the verified value distinctly. Check every mention against the evidence and chronology; a correction must not replace a value with itself. Show how the characters verify and record the correction.
 - Deliver clean Markdown in the requested production format without process commentary.
+
+For Hongguo-style episodic adaptations, use [the episode production prompts](references/hongguo-episode-prompts.md) for source analysis, series outlines, episode drafts, review and rewrite.

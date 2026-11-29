@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { dramaWriteCommand } from "./short-drama.js";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
@@ -22,7 +23,8 @@ import { buildPipelineConfig, findProjectRoot, loadConfig, log, logError, resolv
 export { extractResponsesImageBase64, resolveCoverApiKey } from "@actalk/inkos-core";
 
 export const shortCommand = new Command("short")
-  .description("Short fiction production workflow");
+  .description("Short fiction and episodic drama production")
+  .addCommand(dramaWriteCommand);
 
 shortCommand.command("revise")
   .description("Revise a complete short-fiction Work using its review and update its sales package")
