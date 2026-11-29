@@ -402,6 +402,7 @@ export { getAllEndpoints, getEndpoint, type InkosEndpoint, type InkosModel, type
 export { probeModelsFromUpstream, type ProbedModel } from "./llm/providers/probe.js";
 
 // Agents
+export * from "./agents/short-drama.js";
 export { BaseAgent, type AgentContext } from "./agents/base.js";
 export { ArchitectAgent, type ArchitectOutput } from "./agents/architect.js";
 export { WriterAgent, type WriteChapterInput, type WriteChapterOutput, type TokenUsage } from "./agents/writer.js";
