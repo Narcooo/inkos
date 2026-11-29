@@ -28,10 +28,10 @@ vi.mock("@mariozechner/pi-ai", async (importOriginal) => {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 const MOCK_USAGE = {
-  input: 11,
+  input: 5,
   output: 7,
-  cacheRead: 0,
-  cacheWrite: 0,
+  cacheRead: 4,
+  cacheWrite: 2,
   totalTokens: 18,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
@@ -217,8 +217,22 @@ describe("chatCompletion via pi-ai", () => {
       chatCompletion(client, "test-model", [{ role: "user", content: "ping" }]),
     );
 
-    expect(error.message).toContain("无法连接到 API 服务");
-    expect(error.message).not.toMatch(/kkaiapi/i);
+    expect(error).toMatchObject({code:"LLM_TRANSPORT_ERROR",cause:expect.any(Error)});
+  });
+
+  it("keeps the upstream status when the request identifier contains another status", async () => {
+    mockStreamSimple.mockReturnValue(makeErrorStream("503 Service unavailable (request id: 4012400)"));
+    const error = await captureError(chatCompletion(makeClient(), "test-model", [{ role:"user", content:"ping" }], {retry:false}));
+    expect(error).toMatchObject({code:"LLM_PROVIDER_HTTP_503",cause:expect.any(Error)});
+  });
+
+  it("preserves a response-header timeout and its original cause", async () => {
+    const timedOut = Object.assign(new Error("Headers Timeout Error"), {code:"UND_ERR_HEADERS_TIMEOUT"});
+    const failed = new TypeError("fetch failed",{cause:timedOut});
+    mockCompleteSimple.mockRejectedValueOnce(failed);
+    const client=makeClient(0.7,{stream:false});
+    const error=await captureError(chatCompletion(client,"test-model",[{role:"user",content:"Continue."}],{retry:false}));
+    expect(error).toMatchObject({code:"LLM_RESPONSE_HEADERS_TIMEOUT",cause:failed});
   });
 
   it("retries transient socket termination errors before failing the chapter pipeline", async () => {
@@ -1053,6 +1067,31 @@ describe("createLLMClient per-call maxTokens not capped (v2.0.0)", () => {
     const opts = mockStreamSimple.mock.calls[0]?.[2] as Record<string, unknown>;
     expect(opts.maxTokens).toBe(16384);
   });
+});
+
+it("binds each role's output and context limits independently of role order on a shared endpoint", async () => {
+  const {createLLMClient} = await import("../llm/provider.js");
+  const {LLMConfigSchema} = await import("../models/project.js");
+  const {PipelineRunner} = await import("../pipeline/runner.js");
+  const config = LLMConfigSchema.parse({provider:"openai", service:"kkaiapi", model:"deepseek-v4-pro",
+    apiKey:"fixture", baseUrl:"http://localhost:1234/v1", stream:false});
+  const models = ["deepseek-v4-pro", "unregistered-fixture"];
+  const limits = (client: ReturnType<typeof createLLMClient>) => ({
+    name:client._piModel!.name, contextWindow:client._piModel!.contextWindow, output:client.defaults.maxTokens,
+  });
+  const expected = models.map(model => limits(createLLMClient({...config, model})));
+  expect(expected[0]!.output).not.toBe(expected[1]!.output);
+  for (const order of [[0,1],[1,0]]) {
+    const runner = new PipelineRunner({projectRoot:".", client:createLLMClient(config), model:config.model,
+      defaultLLMConfig:config, modelOverrides:{
+        first:{model:models[0]!,baseUrl:config.baseUrl},second:{model:models[1]!,baseUrl:config.baseUrl},
+        shorthand:models[1]!,inheritedEndpoint:{model:models[1]!},
+      }});
+    for (const index of order) expect(limits(runner.createAgentContext(["first","second"][index]!).client)).toEqual(expected[index]);
+    expect(limits(runner.createAgentContext("shorthand").client)).toEqual(expected[1]);
+    expect(limits(runner.createAgentContext("inheritedEndpoint").client)).toEqual(expected[1]);
+    expect(limits(runner.createAgentContext("unassigned").client)).toEqual(expected[0]);
+  }
 });
 
 describe("createLLMClient with providers lookup", () => {

@@ -1,12 +1,25 @@
 import type {WorkManifest} from './contracts.js';
 
-/** Canonical text collections expose ready-to-use references. Briefs, planning
- * documents, exports and old drafts are not substitutes for manuscript text. */
-export function currentWorkSourceSets(work:WorkManifest) {
-  const current=work.artifacts.flatMap(artifact=>{
-    const revision=artifact.revisions.find(item=>item.id===artifact.currentRevisionId);
-    return revision?[{workId:work.id,artifactId:artifact.id,revisionId:revision.id,path:revision.path,kind:artifact.kind}]:[];
+/** Recovery files are registered for historical reads. Their newest stored
+ * revision still represents an earlier state of the domain's working source. */
+export function registeredWorkSources(work: WorkManifest) {
+  const sources = work.artifacts.flatMap(artifact => {
+    const revision = artifact.revisions.find(item => item.id === artifact.currentRevisionId);
+    return revision ? [{workId:work.id, artifactId:artifact.id, revisionId:revision.id, path:revision.path, kind:artifact.kind}] : [];
   });
+  const paths = new Set(sources.map(source => source.path));
+  const film = paths.has("source/story-graph.json") && paths.has("source/authoring-state.json");
+  const novel = paths.has("source/book.json");
+  return sources.map(source => ({
+    ...source,
+    recoveryCheckpoint: (film && /^source\/snapshots\/\d+\.json$/.test(source.path)) ||
+      (novel && /^source\/story\/snapshots\/\d+\//.test(source.path)),
+  }));
+}
+
+/** Canonical text collections expose ready-to-use references. */
+export function currentWorkSourceSets(work:WorkManifest) {
+  const current = registeredWorkSources(work).filter(source => !source.recoveryCheckpoint);
   const definitions=[
     {id:'novel-manuscript',label:'All available novel chapters in reading order',match:(source:typeof current[number])=>source.kind==='chapter'},
     {id:'short-manuscript',label:'Complete short-fiction manuscript, including opening and chapters',match:(source:typeof current[number])=>source.path==='source/final/full.md'},

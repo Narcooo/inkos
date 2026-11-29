@@ -2,6 +2,7 @@ import { useRef, useEffect, useMemo, useState } from "react";
 import type { Theme } from "../hooks/use-theme";
 import type { TFunction } from "../hooks/use-i18n";
 import type { SSEMessage } from "../hooks/use-sse";
+import type { SessionResponse } from "../store/chat/types";
 import { fetchJson, postApi, useApi } from "../hooks/use-api";
 import type { ChatAttachmentPayload } from "../store/chat/types";
 import { chatSelectors, useChatStore } from "../store/chat";
@@ -74,7 +75,8 @@ import {
 
 interface Nav {
   toDashboard: () => void;
-  toBook: (id: string) => void;
+  toBook: (id: string,sessionId?:string) => void;
+  toWorkChat: (workId:string,profileId:string,sessionId?:string)=>void;
   toServices: () => void;
   toFilm: (projectId: string) => void;
   toFilmStudio: (projectId: string) => void;
@@ -84,6 +86,7 @@ export interface ChatPageProps {
   readonly activeBookId?: string;
   readonly activeWorkId?: string;
   readonly workProfileId?: string;
+  readonly requestedSessionId?:string;
   readonly mode?: "book" | "work" | "book-create" | "project-chat" | "interactive-film-authoring";
   readonly nav: Nav;
   readonly theme: Theme;
@@ -300,7 +303,7 @@ function SkillPickerPanel({
 
 // -- Component --
 
-export function ChatPage({ activeBookId, activeWorkId, workProfileId, mode = activeBookId ? "book" : "book-create", nav, theme, t, sse: _sse }: ChatPageProps) {
+export function ChatPage({ activeBookId, activeWorkId, workProfileId, requestedSessionId, mode = activeBookId ? "book" : "book-create", nav, theme, t, sse: _sse }: ChatPageProps) {
   // -- Store selectors --
   const messages = useChatStore(chatSelectors.activeMessages);
   const activeSession = useChatStore(chatSelectors.activeSession);
@@ -321,7 +324,8 @@ export function ChatPage({ activeBookId, activeWorkId, workProfileId, mode = act
   const createSession = useChatStore((s) => s.createSession);
   const createDraftSession = useChatStore((s) => s.createDraftSession);
   const [creatingWorkSession, setCreatingWorkSession] = useState(false);
-  const [workSessionError, setWorkSessionError] = useState<string | null>(null);
+  const [restoredSessionKey,setRestoredSessionKey]=useState<string|null>(null);
+  const [workSessionError, setWorkSessionError] = useState<{code:string;message:string} | null>(null);
   const markProposalResolved = useChatStore((s) => s.markProposalResolved);
   const loadSessionDetail = useChatStore((s) => s.loadSessionDetail);
   const activateSession = useChatStore((s) => s.activateSession);
@@ -352,7 +356,9 @@ export function ChatPage({ activeBookId, activeWorkId, workProfileId, mode = act
   const currentPlayRun = playRun?.worldId === playWorldId ? playRun.payload : undefined;
   const playMode = currentPlayRun?.mode ?? activeSession?.playMode;
   const routeWorkId = activeWorkId ?? activeBookId;
-  const sessionMatchesRoute = !routeWorkId || (activeSession?.workId ?? activeSession?.bookId) === routeWorkId;
+  const requestedSessionKey=requestedSessionId?JSON.stringify([mode,routeWorkId,workProfileId,requestedSessionId]):null;
+  const sessionMatchesRoute = (!routeWorkId || (activeSession?.workId ?? activeSession?.bookId) === routeWorkId)
+    && (!requestedSessionId || (restoredSessionKey===requestedSessionKey && activeSessionId===requestedSessionId && (!workProfileId||activeSession?.profileId===workProfileId)));
   // A play session must pick its playstyle (点着玩 / 自由玩) before chatting.
   const needsPlayModeChoice = isPlaySurface && !workSessionBinding && !playMode;
   // Even in 点着玩 the world is shaped by free typing first; the choice panel
@@ -537,7 +543,34 @@ export function ChatPage({ activeBookId, activeWorkId, workProfileId, mode = act
     const activeAtStart=useChatStore.getState().activeSessionId;
     const superseded=()=>cancelled||useChatStore.getState().activeSessionId!==activeAtStart;
 
+    setWorkSessionError(null);
+    setRestoredSessionKey(null);
     void (async () => {
+      if (requestedSessionId) {
+        try {
+          const snapshot=await fetchJson<SessionResponse>("/sessions/"+encodeURIComponent(requestedSessionId));
+          if(superseded())return;
+          const session=snapshot.session;
+          if(!session || session.sessionId!==requestedSessionId || (session.workId??session.bookId)!==(activeWorkId??activeBookId)
+            || (mode==="work"&&session.profileId!==workProfileId)){
+            throw Object.assign(new Error(isZh?"所选会话不属于这部作品。":"The selected chat belongs to a different work."),{code:"SESSION_ROUTE_MISMATCH"});
+          }
+          const cached=useChatStore.getState().sessions[requestedSessionId];
+          if(!cached?.stream && !(await loadSessionDetail(requestedSessionId,false,snapshot)) && !useChatStore.getState().sessions[requestedSessionId]?.stream){
+            throw Object.assign(new Error(isZh?"无法恢复所选会话。":"Could not restore the selected chat."),{code:"SESSION_RESTORE_FAILED"});
+          }
+          if(!superseded()){
+            activateSession(requestedSessionId);
+            setRestoredSessionKey(requestedSessionKey);
+          }
+        }catch(error){
+          if(!superseded())setWorkSessionError({
+            code:error instanceof Error&&"code" in error&&typeof error.code==="string"?error.code:"SESSION_RESTORE_FAILED",
+            message:error instanceof Error?error.message:String(error),
+          });
+        }
+        return;
+      }
       if (mode === "work" && activeWorkId && workProfileId) {
         const state = useChatStore.getState();
         const currentSession = state.activeSessionId ? state.sessions[state.activeSessionId] : null;
@@ -566,7 +599,7 @@ export function ChatPage({ activeBookId, activeWorkId, workProfileId, mode = act
 
         const state = useChatStore.getState();
         const currentSession = state.activeSessionId ? state.sessions[state.activeSessionId] : null;
-        if (currentSession?.bookId === activeBookId) {
+        if ((currentSession?.workId ?? currentSession?.bookId) === activeBookId && currentSession) {
           await loadSessionDetail(currentSession.sessionId);
           return;
         }
@@ -630,7 +663,7 @@ export function ChatPage({ activeBookId, activeWorkId, workProfileId, mode = act
     return () => {
       cancelled = true;
     };
-  }, [activeBookId, activeWorkId, activateSession, createDraftSession, loadSessionDetail, loadSessionList, mode, workProfileId]);
+  }, [activeBookId, activeWorkId, activateSession, createDraftSession, loadSessionDetail, loadSessionList, mode, workProfileId, requestedSessionId, requestedSessionKey]);
 
   const addAttachedFiles = (files: FileList | File[]) => {
     const incoming = Array.from(files);
@@ -843,17 +876,28 @@ export function ChatPage({ activeBookId, activeWorkId, workProfileId, mode = act
       : "Tell me what you want to write \u2014 genre, world, protagonist, core conflict";
   })();
 
+  if(requestedSessionId&&!sessionMatchesRoute){
+    return <div className="p-4 text-muted-foreground" role={workSessionError?"alert":"status"} data-error-code={workSessionError?.code}>
+      {workSessionError?.message ?? (isZh?"正在打开所选会话…":"Opening the selected chat…")}
+    </div>;
+  }
   return (
     <div className="flex flex-col h-full flex-1 min-w-0 relative">
       {workSessionBinding ? (
         <div className="flex shrink-0 items-center justify-end gap-3 border-b border-border/30 px-4 py-2">
-          {workSessionError ? <span role="alert" className="text-xs text-destructive">{workSessionError}</span> : null}
+          {workSessionError ? <span role="alert" data-error-code={workSessionError.code} className="text-xs text-destructive">{workSessionError.message}</span> : null}
           <button type="button" disabled={!sessionMatchesRoute || loading || creatingWorkSession || Boolean(input.trim()) || attachedFiles.length > 0}
             className="rounded-lg border border-border/50 px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-40"
             onClick={() => { void (async () => {
               setCreatingWorkSession(true); setWorkSessionError(null);
-              try { createDraftSession(null, "work", undefined, workSessionBinding); }
-              catch(error) { setWorkSessionError(error instanceof Error ? error.message : String(error)); }
+              try {
+                createDraftSession(null, "work", undefined, workSessionBinding);
+                if(requestedSessionId){
+                  if(mode==="book"&&activeBookId)nav.toBook(activeBookId);
+                  else nav.toWorkChat(workSessionBinding.workId,workSessionBinding.profileId);
+                }
+              }
+              catch(error) { setWorkSessionError({code:"WORK_SESSION_CREATION_FAILED",message:error instanceof Error?error.message:String(error)}); }
               finally { setCreatingWorkSession(false); }
             })(); }}>
             {isZh ? "新建作品会话" : "New work session"}
@@ -1038,11 +1082,14 @@ export function ChatPage({ activeBookId, activeWorkId, workProfileId, mode = act
             choices={playChoices}
             disabled={loading || !activeSessionId}
             isZh={isZh}
-            onChoose={(action) => {
+            onChoose={(action, index) => {
               if (!activeSessionId || !playChoiceSet) return;
               setConsumedPlayChoiceKey(playChoiceSet.key);
               autoScrollPinnedRef.current = true;
-              void sendMessage(activeSessionId, action, { activeBookId, sessionKind: currentSessionKind, actionSource: "button" });
+              void sendMessage(activeSessionId, action, {
+                activeBookId, sessionKind: currentSessionKind, actionSource: "button",
+                actionPayload: { playChoice: { renderId: playChoiceSet.key, index } },
+              });
             }}
           />
         </div>

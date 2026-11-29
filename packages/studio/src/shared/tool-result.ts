@@ -15,13 +15,23 @@ function textFromContentParts(content: unknown): string {
 export function exportedRevisionDownloads(value:unknown):Array<{workId:string;artifactId:string;revisionId:string;path:string;package:boolean}>{
   if(!value||typeof value!=='object')return[];
   const details=value as Record<string,unknown>;
-  const execution=details.hostExecution as {status?:unknown;artifacts?:unknown}|undefined;
-  if(execution?.status!=='success'||!Array.isArray(execution.artifacts))return[];
-  return execution.artifacts.filter(item=>item&&typeof item==='object'
-    &&typeof item.workId==='string'&&(typeof details.workId!=='string'||item.workId===details.workId)
-    &&typeof item.path==='string'&&item.path.startsWith('source/exports/')
-    &&typeof item.artifactId==='string'&&typeof item.revisionId==='string')
-    .map(item=>({workId:item.workId,artifactId:item.artifactId,revisionId:item.revisionId,path:item.path,package:item.path.endsWith('.zip')}));
+  const execution=details.hostExecution as {status?:unknown;artifacts?:unknown;risk?:unknown}|undefined;
+  if(execution?.status!=='success'||!Array.isArray(execution.artifacts))return [];
+  const outputs = [...execution.artifacts];
+  if ((execution.risk === 'recoverable-write' || execution.risk === 'destructive-write') && Array.isArray(details.operationReceipts)) {
+    for (const receipt of details.operationReceipts) {
+      if (receipt?.operation === 'export' && receipt.output) outputs.push(receipt.output);
+    }
+  }
+  const downloads = new Map<string,{workId:string;artifactId:string;revisionId:string;path:string;package:boolean}>();
+  for (const ref of outputs) {
+    if (!ref || typeof ref.workId!=='string' || (typeof details.workId==='string' && ref.workId!==details.workId) ||
+        typeof ref.artifactId!=='string' || typeof ref.revisionId!=='string' || typeof ref.path!=='string' || !ref.path.startsWith('source/exports/')) continue;
+    downloads.set(JSON.stringify([ref.workId,ref.artifactId,ref.revisionId]),{
+      workId:ref.workId,artifactId:ref.artifactId,revisionId:ref.revisionId,path:ref.path,package:ref.path.endsWith('.zip'),
+    });
+  }
+  return [...downloads.values()];
 }
 
 /** Model observations carry control facts; the author sees their display text. */

@@ -70,6 +70,7 @@ export interface StudioChatRequestSnapshot {
   readonly status: "running" | "completed" | "failed" | "cancelled";
   readonly completedAt?: number;
   readonly completionStatus?: StudioCompletionStatus;
+  readonly blockedEpisode?: AgentSessionResult["blockedEpisode"];
   readonly toolExecutions?: ReadonlyArray<ToolExecution>;
   readonly retry?: FailedSendRecord;
   readonly error?: { readonly code: string; readonly message: string };

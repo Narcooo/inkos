@@ -1,10 +1,13 @@
+import { RecordedInputs } from "../agent/recorded-inputs.js";
 import { BaseAgent } from "./base.js";
-import { StateValidationToolSchema, StateProjectionReviewToolSchema } from "./state-validation-tool.js";
+import { type Static } from "@sinclair/typebox";
+import { StateCorrectionToolSchema, StateValidationToolSchema, StateProjectionReviewToolSchema } from "./state-validation-tool.js";
 import type { Observation } from "../models/observation.js";
 import { numberReviewSource, resolveObservationSources } from '../models/observation.js';
 import type { RuntimeStateSnapshot } from '../state/state-reducer.js';
 
 export interface ValidationResult {
+  readonly failureCode?: string;
   readonly observations: ReadonlyArray<Observation>;
   readonly consistent: boolean;
   readonly reconciliationRequired: boolean;
@@ -126,34 +129,42 @@ ${chapterContent}`;
     // State projection represents the prose that exists. Planning documents
     // remain inputs to content review, not requirements to alter its projection.
     const sources=new Map([['chapter',chapterContent]]);
-    const resolve=(result:{corrections:Array<{targetId:string;reason:string;sourceRefs:Array<{sourceId:string;startLine:number;endLine:number}>}>})=>
-      result.corrections.map(correction=>{
-        const target=targets.find(item=>item.id===correction.targetId);
-        if(!target&&!['missing-state-fact','missing-hook'].includes(correction.targetId)){
-          const details={code:'STATE_CORRECTION_TARGET_INVALID',targetId:correction.targetId,
-            validTargetIds:[...targets.map(item=>item.id),'missing-state-fact','missing-hook'],
-            instruction:'Use an exact proposed record ID, or a missing-entry ID for an addition.'};
-          throw Object.assign(new Error(JSON.stringify(details)),details);
-        }
-        const observation=resolveObservationSources([{
-          code:`state-reconciliation:${correction.targetId}`,category:'execution' as const,assessment:'issue' as const,
-          summary:correction.reason,
-          evidence:[],sourceRefs:correction.sourceRefs,
-        }],sources)[0]!;
-        return {...observation,sourceRefs:[
-          {sourceId:`projection:${correction.targetId}`,quote:JSON.stringify(target??{id:correction.targetId})},
-          ...observation.sourceRefs,
-        ]};
-      });
+    const recorded = new RecordedInputs<Observation>();
+    let corrections!: Observation[];
+    const record = (correction: Static<typeof StateCorrectionToolSchema>) => {
+      const target = targets.find(item => item.id === correction.targetId);
+      if (!target && !['missing-state-fact','missing-hook'].includes(correction.targetId)) {
+        const details={code:'STATE_CORRECTION_TARGET_INVALID',targetId:correction.targetId,
+          validTargetIds:[...targets.map(item=>item.id),'missing-state-fact','missing-hook']};
+        throw Object.assign(new Error(JSON.stringify(details)),details);
+      }
+      const observation=resolveObservationSources([{
+        code:`state-reconciliation:${correction.targetId}`,category:'execution' as const,assessment:'issue' as const,
+        summary:correction.reason,evidence:[],sourceRefs:correction.sourceRefs,
+      }],sources)[0]!;
+      const sourceRefs=[{sourceId:`projection:${correction.targetId}`,quote:JSON.stringify(target??{id:correction.targetId})},...observation.sourceRefs];
+      const correctionId=recorded.record({...observation,sourceRefs});
+      return {correctionId,sourceRefs};
+    };
     const {result}=await this.submitStructured([
-      {role:'system',content:`Validate the proposed factual projection, not story craft. Each target has an exact proposed record (after) and its corresponding baseline (before), if any. Historical state facts remain stored with validUntilChapter; their absence from the active-state display does not mean they were deleted. Baseline facts are established context and do not need to be repeated in this chapter. Check the proposed records against this chapter, including any updates it requires but the proposal omitted. A correction must name the actual affected proposed record and cite source evidence. Compatible paraphrases, internal identifier naming and desired future plot events do not require correction. Do not assume an intention has already happened or been communicated. If earlier source text is unavailable, do not claim it lacks an established fact. Source contradictions or uncertainty that cannot be repaired in the projection go in observations. Return no corrections when all proposed facts are accurate. ${language==='en'?'Respond in English.':'用中文回答。'}`},
+      {role:'system',content:`Validate the proposed factual projection, not story craft. Each target has an exact proposed record (after) and its corresponding baseline (before), if any. Historical state facts remain stored with validUntilChapter; their absence from the active-state display does not mean they were deleted. Baseline facts are established context and do not need to be repeated in this chapter. Check the proposed records against this chapter, including any updates it requires but the proposal omitted. A correction must name the actual affected proposed record and cite source evidence. Compatible paraphrases, internal identifier naming and desired future plot events do not require correction. Do not assume an intention has already happened or been communicated. If earlier source text is unavailable, do not claim it lacks an established fact. Source contradictions or uncertainty that cannot be repaired in the projection go in observations. Record each necessary correction with record_state_correction. Read back the resolved chapter passages and finish with the receipt numbers to keep. Omit withdrawn corrections. Return an empty selection when all proposed facts are accurate. ${language==='en'?'Respond in English.':'用中文回答。'}`},
       {role:'user',content:JSON.stringify({chapter:proposed.currentState.chapter,targets,
         sources:[...sources].map(([sourceId,text])=>({sourceId,numberedLines:numberReviewSource(text)})),
       })},
     ],{name:'submit_state_validation',label:'Validate proposed records',description:'Identify necessary factual corrections to exact proposed records.',
-      parameters:StateProjectionReviewToolSchema,validate:result=>{resolve(result);return result;},
+      parameters:StateProjectionReviewToolSchema,maxTurns:16,
+      supportingTools:[{name:'record_state_correction',label:'Record a proposed factual correction',
+        description:'Identify one affected record and the chapter passages that establish the correction.',parameters:StateCorrectionToolSchema,
+        execute:async(_id,input)=>{
+          const receipt=record(input as Static<typeof StateCorrectionToolSchema>);
+          return {content:[{type:'text',text:JSON.stringify(receipt)}],details:receipt};
+        },
+      }],
+      validate:result=>{
+        corrections = recorded.select(result.correctionIds, 'STATE_CORRECTION_RECEIPT_UNKNOWN');
+        return result;
+      },
     },{maxTokens:Math.min(8192,this.ctx.client.defaults.maxTokens),professionalGuidance:false});
-    const corrections=resolve(result);
     const observations:Observation[]=[...corrections,...(result.observations.trim()?[{
       code:'state-projection-review',category:'execution' as const,assessment:'observation' as const,summary:result.observations,evidence:[],
     }]:[])];

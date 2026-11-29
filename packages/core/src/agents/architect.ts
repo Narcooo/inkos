@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { readdir } from "node:fs/promises";
 import { renderHooksProjection } from "../state/state-projections.js";
 import { BookRulesSchema, type BookRules } from "../models/book-rules.js";
-import { FoundationDetailsToolSchema, FoundationOutlineToolSchema, FoundationCastIndexToolSchema, foundationCastDocumentsToolSchema } from "./architect-tool.js";
+import { FoundationDetailsToolSchema, FoundationOutlineToolSchema, validateFoundationSpan, renderFoundationVolumes, FoundationCastIndexToolSchema, foundationCastDocumentsToolSchema } from "./architect-tool.js";
 import type { HookRecord } from "../models/runtime-state.js";
 import { createInitialRuntimeState } from "../state/runtime-state-store.js";
 import { commitAtomicFileSet, type AtomicFileWrite } from "../utils/atomic-file-set.js";
@@ -70,6 +70,7 @@ export class ArchitectAgent extends BaseAgent {
       : `请为标题为"${book.title}"的${book.genre}作品生成完整基础设定。`;
 
     return this.generateFoundationInStages({
+      targetChapters:book.targetChapters,
       systemPrompt: langPrefix + systemPrompt + revisePrompt,
       userMessage,
       language: resolvedLanguage,
@@ -221,6 +222,7 @@ ${reviseFrom.userFeedback || "（无）"}
       : `以下是《${book.title}》的已有正文资料包，请从中反向推导完整基础设定：\n\n${chaptersText}`;
 
     return this.generateFoundationInStages({
+      targetChapters:book.targetChapters,
       systemPrompt,
       userMessage,
       language: resolvedLanguage,
@@ -251,6 +253,7 @@ ${reviseFrom.userFeedback || "（无）"}
     });
 
     return this.generateFoundationInStages({
+      targetChapters:book.targetChapters,
       systemPrompt,
       userMessage: `请为标题为"${book.title}"的${fanficMode}模式同人小说生成基础设定。目标${book.targetChapters}章，每章${book.chapterWordCount}字。`,
       language: resolvedLanguage,
@@ -260,12 +263,13 @@ ${reviseFrom.userFeedback || "（无）"}
   }
 
   private async generateFoundationInStages(input: {
+    readonly targetChapters:number;
     readonly systemPrompt: string;
     readonly userMessage: string;
     readonly language: "zh" | "en";
     readonly onOutline?: (outline: { readonly storyFrame: string; readonly volumeMap: string }) => void | Promise<void>;
   }): Promise<ArchitectOutput> {
-    const { result: outline } = await this.submitStructured(
+    const { result: submitted } = await this.submitStructured(
       [
         { role: "system", content: input.systemPrompt },
         { role: "user", content: input.userMessage },
@@ -277,9 +281,14 @@ ${reviseFrom.userFeedback || "（无）"}
           ? "Submit the readable story frame and volume map."
           : "提交可读的故事框架与卷纲。",
         parameters: FoundationOutlineToolSchema,
+        validate: outline => {
+          validateFoundationSpan(outline.volumes,input.targetChapters);
+          return outline;
+        },
       },
-      { maxTokens: Math.min(8192, this.ctx.client.defaults.maxTokens) },
+      { maxTokens: Math.min(8192, this.ctx.client.defaults.maxTokens), recoverOutputLimit:true },
     );
+    const outline={storyFrame:submitted.storyFrame,volumeMap:renderFoundationVolumes(submitted.volumes,input.language)};
     await input.onOutline?.({
       storyFrame: outline.storyFrame.trim(),
       volumeMap: outline.volumeMap.trim(),

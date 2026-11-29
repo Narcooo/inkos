@@ -27,20 +27,25 @@ it('binds reconciliation to proposed records and rechecks the repaired snapshot 
     const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString());requests.push(body);
     const input=JSON.parse(body.messages.find((m:any)=>m.role==='user').content);
     validationInputs.push(input);
-    const args=requests.length===3?{corrections:[],observations:''}:{corrections:[
-      {targetId:requests.length===1?'previous-fact-0':'fact-0',reason:'Nina has moved to the hall.',sourceRefs:[{sourceId:'chapter',startLine:1,endLine:1}]},
-      {targetId:'fact-1',reason:'The key is on the desk.',sourceRefs:[{sourceId:'chapter',startLine:1,endLine:1}]},
-    ],observations:'The outline omits the room color; that is not a projection correction.'};
-    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'state-'+requests.length,type:'function',function:{name:'submit_state_validation',arguments:JSON.stringify(args)}}]}}]}));
+    const call=(name:string,args:unknown,i:number)=>({id:`state-${requests.length}-${i}`,type:'function',function:{name,arguments:JSON.stringify(args)}});
+    const correction=(targetId:string,reason:string,i:number)=>call('record_state_correction',
+      {targetId,reason,sourceRefs:[{sourceId:'chapter',startLine:1,endLine:1}]},i);
+    const receipts=body.messages.filter((m:any)=>m.role==='tool').map((m:any)=>JSON.parse(m.content))
+      .filter((m:any)=>typeof m.correctionId==='number');
+    const calls=requests.length===1?[correction('previous-fact-0','Nina has moved.',1)]
+      :requests.length===2?[correction('fact-0','Nina has moved to the hall.',1),correction('fact-1','The key is on the desk.',2)]
+      :[call('submit_state_validation',{correctionIds:receipts.map((r:any)=>r.correctionId),
+        observations:receipts.length?'The outline omits the room color; that is not a projection correction.':''},1)];
+    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:calls}}]}));
   });server.listen(0,'127.0.0.1');await once(server,'listening');
   try{
     const client=createLLMClient({service:'custom',provider:'openai',configSource:'studio',model:'fixture',apiKey:'fixture',baseUrl:`http://127.0.0.1:${(server.address() as {port:number}).port}/v1`,apiFormat:'chat',stream:false,thinkingBudget:0});
     const settleChapterState=vi.fn().mockResolvedValue(output(corrected));
     const result=await validateChapterTruthPersistence({writer:{settleChapterState},validator:new StateValidatorAgent({client,model:'fixture',projectRoot:'/tmp'}),book:{} as never,bookDir:'/unused',chapterNumber:2,title:'Move',content:chapter,persistenceOutput:output(unchanged),previousTruth:{oldState:renderCurrentStateProjection(baseline.currentState,'en'),oldHooks:renderHooksProjection(baseline.hooks,'en'),snapshot:baseline},authorityContext:{storyFrame:'A future scene will end at the garden.',bookRules:'Build dramatic scenes.'},reducedControlInput:{chapterIntent:'Record the current scene.',contextPackage:{chapter:2,selectedContext:[]}},language:'en',logWarn:()=>{}});
-    expect(requests).toHaveLength(3);
-    expect(validationInputs.map(input=>input.sources.map((source:any)=>source.sourceId))).toEqual([['chapter'],['chapter'],['chapter']]);
+    expect(requests).toHaveLength(4);
+    expect(validationInputs.map(input=>input.sources.map((source:any)=>source.sourceId))).toEqual([['chapter'],['chapter'],['chapter'],['chapter']]);
     expect(validationInputs.map(input=>Object.fromEntries(input.targets.filter((t:any)=>t.active).map((t:any)=>[t.after.subject,t.after.object])))).toEqual([
-      {Nina:'gallery',key:'pocket'},{Nina:'gallery',key:'pocket'},{Nina:'hall',key:'desk'},
+      {Nina:'gallery',key:'pocket'},{Nina:'gallery',key:'pocket'},{Nina:'gallery',key:'pocket'},{Nina:'hall',key:'desk'},
     ]);
     expect(JSON.parse(requests[1].messages.find((m:any)=>m.role==='tool').content)).toMatchObject({code:'STATE_CORRECTION_TARGET_INVALID'});
     expect(settleChapterState).toHaveBeenCalledTimes(1);

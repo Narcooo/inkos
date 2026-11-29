@@ -1,6 +1,6 @@
 import {Type,type Static} from '@sinclair/typebox';
 import {splitSourceLines} from '../utils/source-text.js';
-import {textRangeEditContract,textScopedSelectionEditContract} from '../utils/text-range-edits.js';
+import {textRangeEditContract,textScopedSelectionEditContract,textOffsetSelectionEditContract} from '../utils/text-range-edits.js';
 import type {SourceIdentity} from './source-locator.js';
 
 export const AuthorTextScopeSchema=Type.Object({
@@ -12,7 +12,22 @@ export const AuthorTextScopeSchema=Type.Object({
   reason:Type.String({description:'Identify the author-authorized units and protected boundaries.'}),
   focus:Type.Optional(Type.Array(Type.Object({id:Type.String(),name:Type.String(),description:Type.String()},{additionalProperties:false}))),
 },{additionalProperties:false});
-export type AuthorTextScope=Static<typeof AuthorTextScopeSchema>;
+// Only the script index can create an insertion point after an existing silent speaker cue.
+export const StoredAuthorTextScopeSchema=Type.Object({
+  ...AuthorTextScopeSchema.properties,
+  selections:Type.Array(Type.Object({...AuthorTextScopeSchema.properties.selections.items.properties,
+    offsetInUnit:Type.Optional(Type.Integer({minimum:0}))},{additionalProperties:false})),
+  dialogueInsertions:Type.Optional(Type.Array(Type.String({minLength:1}),{minItems:1,uniqueItems:true})),
+},{additionalProperties:false});
+/** A reviewed instruction affirmatively retains every addressed line. This receipt grants no write ranges. */
+export const RetainedLineOperationSchema=Type.Object({
+  kind:Type.Literal('retained'),decisions:Type.Array(Type.Object({
+    line:Type.Integer({minimum:1}),sourceText:Type.String({minLength:1}),authorWords:Type.String({minLength:1}),
+    instructionWords:Type.String({minLength:1}),reason:Type.String({minLength:1}),
+  },{additionalProperties:false}),{minItems:1}),
+},{additionalProperties:false});
+export type RetainedLineOperation=Static<typeof RetainedLineOperationSchema>;
+export type AuthorTextScope=Static<typeof StoredAuthorTextScopeSchema>;
 
 export const AUTHOR_TARGET_AUTHORITY='Treat the requested identity and position as hard boundaries, even when another character or passage better fits the requested emotional effect. Never substitute a different target based on your interpretation of the plot.';
 
@@ -53,7 +68,7 @@ export type AuthorTextEditContract=(ReturnType<typeof textRangeEditContract>|Ret
 
 export function authorTextScopeContract(content:string,result:AuthorTextScope):AuthorTextEditContract{
   if(result.wholeDocument){
-    if(result.selections.length)throw new Error('Whole-document scope must not also select partial text');
+    if(result.selections.length||result.dialogueInsertions)throw Object.assign(new Error('Whole-document scope must not also select partial text'),{code:'ARTIFACT_EDIT_RANGE_INVALID'});
     return {...textRangeEditContract(content,[{startLine:1,endLine:splitSourceLines(content).length}]),focus:result.focus??[]};
   }
   const {byId}=sourceUnits(content);
@@ -61,8 +76,20 @@ export function authorTextScopeContract(content:string,result:AuthorTextScope):A
     const unit=byId.get(selection.unitId);
     if(!unit)throw Object.assign(new Error('Choose an existing paragraph or line ID from the supplied document.'),{code:'ARTIFACT_EDIT_TARGET_NOT_FOUND'});
     const inlineFragment = Boolean(selection.text && selection.text !== unit.text && unit.startLine === unit.endLine);
-    return{...unit,text:selection.text||unit.text,singleLine:selection.unitId.includes('.l')||inlineFragment};
+    return{...unit,text:selection.text||unit.text,offsetInUnit:selection.offsetInUnit,singleLine:selection.unitId.includes('.l')||inlineFragment};
   });
+  if(result.dialogueInsertions){
+    const offsets=[0];for(const line of splitSourceLines(content))offsets.push(offsets.at(-1)!+line.length);
+    const spans=selections.length?textScopedSelectionEditContract(content,selections).ranges.map(({startOffset,endOffset,singleLine})=>({startOffset,endOffset,singleLine})):[];
+    for(const id of result.dialogueInsertions){
+      const line=byId.get(id);
+      if(!line||!id.includes('.l')||line.startLine!==line.endLine)throw Object.assign(new Error('A script reply requires its original speaker cue line.'),{code:'SCRIPT_SCOPE_UNIT_INVALID'});
+      const end=offsets[line.startLine-1]!+line.text.replace(/\r?\n$/u,'').length;
+      spans.push({startOffset:end,endOffset:end,singleLine:true});
+    }
+    spans.sort((a,b)=>a.startOffset-b.startOffset);
+    return {...textOffsetSelectionEditContract(content,spans),focus:result.focus??[]};
+  }
   return {...textScopedSelectionEditContract(content,selections),focus:result.focus??[]};
 }
 

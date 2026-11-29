@@ -4,8 +4,9 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "@sinclair/typebox";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createLLMClient } from "../llm/provider.js";
+import { applyModelRequestCapabilities } from "../llm/model-request-capabilities.js";
 import { resolveServiceModel } from "../llm/service-resolver.js";
 import { BaseAgent } from "../agents/base.js";
 import type { StreamProgress } from "../llm/provider.js";
@@ -14,20 +15,74 @@ import { withExecutionEvidence } from "../harness/execution-evidence.js";
 import { compileHarnessContextText } from "../agent/agent-session.js";
 import { runWorkerAgent, runWorkerAgentTool } from "../agent/worker-agent.js";
 
+it("sends required tool selection only on a verified gateway, model and thinking mode", () => {
+  const client=createLLMClient({service:"kkaiapi",provider:"openai",configSource:"studio",apiFormat:"chat",
+    model:"DeepSeek-V4-Pro-0813",baseUrl:"https://api.kkaiapi.com/v1",apiKey:"fixture",stream:true,thinkingBudget:0});
+  const model=client._piModel!;
+  const payload={tools:[{type:"function",function:{name:"submit"}}],thinking:{type:"disabled"}};
+  const shape=(body:unknown, route=model, choice:unknown="required")=>applyModelRequestCapabilities(body,route,choice);
+  for(const id of ["DeepSeek-V4-Pro-0813","deepseek-v4.1-flash"]){
+    expect(shape(payload,{...model,id})).toMatchObject({tool_choice:"required"});
+  }
+  expect(shape(payload,{...model,baseUrl:"https://example.com/v1"})).not.toHaveProperty("tool_choice");
+  expect(shape(payload,{...model,id:"unspecified"})).not.toHaveProperty("tool_choice");
+  expect(shape({...payload,thinking:{type:"enabled"}})).not.toHaveProperty("tool_choice");
+  expect(shape({thinking:payload.thinking})).not.toHaveProperty("tool_choice");
+  expect(shape(payload,model,"none")).toMatchObject({tool_choice:"none"});
+});
+
+it.each([
+  {stream:true,model:"DeepSeek-V4-Pro-0813"},{stream:false,model:"DeepSeek-V4-Pro-0813"},
+  {stream:true,model:"deepseek-v4.1-flash"},
+])("recovers one truncated review submission with unchanged inputs ($model, stream=$stream)",async ({stream,model})=>{
+  const requests:Array<{tool_choice?:string;messages:unknown;max_tokens:number;thinking?:{type:string}}>=[];
+  const responses=["tool_calls","length","tool_calls","length","length"];
+  vi.stubGlobal("fetch",async(input:Parameters<typeof fetch>[0],init?:RequestInit)=>{
+    const body=await new Request(input,init).json() as (typeof requests)[number];
+    requests.push(body);
+    const finish=responses.shift();
+    const delta=finish==="length"?{role:"assistant",content:"Unfinished review"}:{role:"assistant",tool_calls:[{
+      id:"r1",index:0,type:"function",function:{name:"submit_result",arguments:JSON.stringify({value:3})},
+    }]};
+    const usage={prompt_tokens:4,completion_tokens:5,total_tokens:9};
+    if(!stream)return Response.json({choices:[{message:delta,finish_reason:finish}],usage});
+    const chunks=[{choices:[{index:0,delta,finish_reason:null}]},{choices:[{index:0,delta:{},finish_reason:finish}],usage}];
+    return new Response(chunks.map(c=>"data: "+JSON.stringify({id:"r",object:"chat.completion.chunk",...c})+"\n\n").join("")+"data: [DONE]\n\n",
+      {headers:{"Content-Type":"text/event-stream"}});
+  });
+  try{
+    const client=createLLMClient({service:"kkaiapi",provider:"openai",configSource:"studio",model,apiFormat:"chat",baseUrl:"https://api.kkaiapi.com/v1",apiKey:"fixture",stream,thinkingBudget:0});
+    const evidence:Array<{type:string;data:Record<string,unknown>}>=[];
+    const run=()=>withExecutionEvidence((type,data)=>evidence.push({type,data}),()=>runWorkerAgentTool(client,model,[{role:"user",content:"Review the source and submit the value."}],
+      {name:"submit_result",label:"Submit",description:"Submit the value",parameters:Type.Object({value:Type.Integer()})},
+      {maxTokens:128,requireToolAfterTruncation:true}));
+    await expect(run()).resolves.toEqual({value:3});
+    await expect(run()).resolves.toEqual({value:3});
+    await expect(run()).rejects.toMatchObject({code:"MODEL_OUTPUT_LIMIT"});
+    expect(requests.map(r=>r.tool_choice)).toEqual([undefined,undefined,"required",undefined,"required"]);
+    expect(requests.every(r=>r.thinking?.type==="disabled" && r.max_tokens===128)).toBe(true);
+    expect(requests[2]!.messages).toEqual(requests[1]!.messages);
+    expect(requests[2]!.max_tokens).toBe(requests[1]!.max_tokens);
+    expect(requests[4]!.messages).toEqual(requests[3]!.messages);
+    expect(evidence.filter(e=>e.type==="model-call-retry").map(e=>e.data)).toEqual(Array(2).fill(expect.objectContaining({reason:"MODEL_OUTPUT_LIMIT",recovery:"required_tool_choice",sameContext:true})));
+  }finally{vi.unstubAllGlobals();}
+});
+
 it.each([
   { streaming: true, modelId: 'fixture', samplingAllowed: true },
   { streaming: false, modelId: 'fixture', samplingAllowed: true },
   { streaming: true, modelId: 'claude-sonnet-5-5', samplingAllowed: false },
   { streaming: false, modelId: 'claude-sonnet-5-5', samplingAllowed: false },
 ])('enforces required tool selection without rejecting an ordinary answer ($modelId, stream=$streaming)', async ({ streaming, modelId, samplingAllowed }) => {
-  const received: Array<{ messages: Array<{role:string}>; stream?: boolean; tool_choice?: unknown; temperature?: number; top_p?: number; top_k?: number }> = [];
+  const received: Array<{ messages: Array<{role:string}>; tools: Array<{function:{name:string}}>; stream?: boolean; tool_choice?: unknown; temperature?: number; top_p?: number; top_k?: number }> = [];
   const preparedKeys:unknown[]=[];
   let completeTool = false;
+  const finalSelections: string[] = [];
   const server = createServer(async (request, response) => {
     const chunks = []; for await (const chunk of request) chunks.push(chunk);
     received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-    const call = completeTool && received.length === 3
-      ? { id: 'result-1', type: 'function', function: { name: 'submit_value', arguments: '{"value":7}' } } : undefined;
+    const name = finalSelections.shift() ?? (completeTool && received.length === 3 ? 'submit_value' : undefined);
+    const call = name ? { id: 'result-1', type: 'function', function: { name, arguments: '{"value":7}' } } : undefined;
     if (received.at(-1)?.stream) {
       response.writeHead(200, { 'Content-Type': 'text/event-stream' });
       response.write(`data: ${JSON.stringify({ id: 'selection', object: 'chat.completion.chunk', choices: [{ index: 0,
@@ -73,6 +128,13 @@ it.each([
     expect(received).toHaveLength(5);
     expect((await run('none')).stopReason).toBe('stop');
     expect(received.at(-1)?.tool_choice).toBe('none');
+    const attemptsBefore = received.length;
+    finalSelections.push('measure_draft', 'submit_value');
+    const finalResult = await run('required');
+    expect(finalResult).toMatchObject({stopReason:'toolUse',content:[{type:'toolCall',name:'submit_value',arguments:{value:7}}]});
+    expect(received.slice(attemptsBefore).map(request => request.tools.map(tool => tool.function.name)))
+      .toEqual([['submit_value'],['submit_value']]);
+
     // Text-producing workers exercise both the custom HTTP and Pi SDK paths.
     for (const textClient of [client, { ...client, service: 'openai' }]) {
       const result = await runWorkerAgent(textClient, modelId, [{ role: 'user', content: 'Reply briefly.' }], { temperature: 0.3, maxTokens: 128 });

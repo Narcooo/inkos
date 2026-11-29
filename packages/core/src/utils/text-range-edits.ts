@@ -4,7 +4,7 @@ import {splitSourceLines} from './source-text.js';
 export const TextEditRangeSchema=Type.Object({startLine:Type.Integer({minimum:1}),endLine:Type.Integer({minimum:1})});
 export type TextEditRange={startLine:number;endLine:number};
 export const TextEditSelectionSchema=Type.Object({startLine:Type.Integer({minimum:1}),endLine:Type.Integer({minimum:1}),text:Type.String({minLength:1})});
-export type TextEditSelection=TextEditRange&{text:string;singleLine?:boolean};
+export type TextEditSelection=TextEditRange&{text:string;singleLine?:boolean;offsetInUnit?:number};
 type OffsetSelection=TextEditSelection&{content:string;protectedPrefix:string;protectedSuffix:string;startOffset:number;endOffset:number};
 
 /** Line bounds disambiguate repeated phrases; exact text protects other content on the same line. */
@@ -13,7 +13,12 @@ export function textScopedSelectionEditContract(content:string,selections:readon
   const spans=selections.map(selection=>{
     textRangeEditContract(content,[selection]);
     const region=lines.slice(selection.startLine-1,selection.endLine).join('');
-    const local=textSelectionEditContract(region,selection.text).ranges[0]!;
+    const start=selection.offsetInUnit;
+    if(start!==undefined && (!Number.isSafeInteger(start) || start<0 || !selection.text || region.slice(start,start+selection.text.length)!==selection.text)){
+      throw Object.assign(new Error('The addressed fragment does not match its original source unit.'),{code:'ARTIFACT_EDIT_RANGE_INVALID'});
+    }
+    const local=start===undefined ? textSelectionEditContract(region,selection.text).ranges[0]!
+      : {startOffset:start,endOffset:start+selection.text.length};
     const offset=lines.slice(0,selection.startLine-1).join('').length;
     return{...selection,content:selection.text,protectedPrefix:region.slice(0,local.startOffset),protectedSuffix:region.slice(local.endOffset),startOffset:offset+local.startOffset,endOffset:offset+local.endOffset};
   }).sort((a,b)=>a.startOffset-b.startOffset);
@@ -36,7 +41,16 @@ function selectionContract(content:string,spans:readonly OffsetSelection[]){
   if(!spans.length||spans.some((s,i)=>!Number.isInteger(s.startOffset)||!Number.isInteger(s.endOffset)||s.startOffset<0||s.endOffset<s.startOffset||s.endOffset>content.length||(i>0&&s.startOffset<spans[i-1]!.endOffset)))throw Object.assign(new Error('Editable text selections must be non-overlapping source offsets'),{code:'ARTIFACT_EDIT_RANGE_INVALID'});
   return{
     ranges:spans.map((span,index)=>({...span,index})),
-    parameters:Type.Object(Object.fromEntries(spans.map((span,index)=>[`selection_${index}_text`,Type.String({description:'Replacement characters for content only. The protectedPrefix and protectedSuffix are already retained; do not reproduce or rewrite them.'})])),{additionalProperties:false}),
+    parameters:Type.Object(Object.fromEntries(spans.map((span,index)=>[
+      `selection_${index}_text`,
+      Type.String({description:[
+        'Replace only this selection. The host retains its protected prefix and suffix.',
+        ...(span.singleLine ? [
+          'Write one line of the selected content type, preserving its line boundary.',
+          span.content.endsWith('\n') ? 'Preserve the original final newline.' : 'Do not append a newline.',
+        ] : []),
+      ].join(' ')}),
+    ])),{additionalProperties:false}),
     apply(replacements:Record<string,string>){let cursor=0;const output:string[]=[];for(const [index,span] of spans.entries()){
       const replacement=replacements[`selection_${index}_text`]!;
       const body=span.content.endsWith('\n')?replacement.replace(/\r?\n$/,''):replacement;

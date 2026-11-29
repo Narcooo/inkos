@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { PlayPresentationSchema, legacyPresentation, type PlayPresentation } from "./play-presentation.js";
+import { createHash, randomUUID } from "node:crypto";
+import { createPlayPresentation, PlayPresentationSchema, legacyPresentation, type PlayPresentation } from "./play-presentation.js";
 import { legacyReceiptChoices } from "./play-presentation-legacy.js";
 import { join, normalize, sep } from "node:path";
 import { z } from "zod";
@@ -14,12 +14,13 @@ import {
 import type { PlayGraphSnapshot } from "./play-db.js";
 import type { PlayGraphDB } from "./play-db-factory.js";
 import { commitAtomicFileSet } from "../utils/atomic-file-set.js";
+import { readArtifactRevision } from "../harness/artifact-reader.js";
 import { syncWorkSourceArtifacts } from "../harness/source-sync.js";
 import { createWorkManifest,loadWorkManifest } from "../harness/work-store.js";
 import {createBuiltInWorkProfileRegistry} from '../harness/builtin-profiles.js';
 import { listWorkManifests, workDirectory } from "../harness/work-store.js";
 
-const PlayTranscriptTurnSchema = z.object({
+export const PlayTranscriptTurnSchema = z.object({
   role: z.enum(["user", "assistant", "system", "tool"]),
   content: z.string(),
   timestamp: z.number().int().nonnegative(),
@@ -28,7 +29,7 @@ const PlayTranscriptTurnSchema = z.object({
 
 export type PlayTranscriptTurn = z.infer<typeof PlayTranscriptTurnSchema>;
 
-const PlayWorldSchema = z.object({
+export const PlayWorldSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   premise: z.string(),
@@ -80,6 +81,67 @@ export class PlayStore {
 
   async ensureWorld(worldId: string): Promise<void> {
     await mkdir(this.worldDir(worldId), { recursive: true });
+  }
+
+  async hasPlayableOpening(worldId: string, runId: string): Promise<boolean> {
+    if (!await this.loadWorld(worldId)) return false;
+    // Legacy runs may start with a saved state and graph, before the first transcript entry.
+    return (await this.loadCurrentState(worldId, runId)) !== null;
+  }
+
+  async commitOpening(world: PlayWorld, runId: string, sceneText: string, choices: readonly string[]): Promise<void> {
+    const prefix = `source/runs/${assertSafeSegment(runId)}/`;
+    const state = PlayCurrentStateSchema.parse({turn:0, worldId:world.id, runId, mode:world.mode,
+      premise:world.premise, worldContract:world.worldContract, visualContract:world.visualContract});
+    const presentation = createPlayPresentation(0, sceneText, choices);
+    const turn: PlayTranscriptTurn = {role:"assistant", content:sceneText, suggestedActions:[...choices], timestamp:Date.now()};
+    const writes = [
+      {file:"state/current.json", content:JSON.stringify(state,null,2)},
+      {file:"presentation.json", content:JSON.stringify(presentation,null,2)},
+      {file:"projections/scene.md", content:sceneText},
+      {file:"transcript.jsonl", content:JSON.stringify(turn)},
+    ];
+    await syncWorkSourceArtifacts({projectRoot:this.projectRoot, workId:world.id, accept:true,
+      acceptPaths:["source/world.json",prefix+"play.db",prefix+"projections/state.md",...writes.map(w=>prefix+w.file)],
+      writes:writes.map(w=>({relativePath:join("works",world.id,prefix,w.file),content:w.content+"\n"})),
+    });
+  }
+
+  /** Recover an opening already played on versions that left its definition as a candidate. */
+  async registerPlayedWorld(world: PlayWorld, runId: string, state: PlayCurrentState, presentation: PlayPresentation): Promise<void> {
+    const work = await loadWorkManifest(this.projectRoot, world.id);
+    const prefix = `source/runs/${assertSafeSegment(runId)}/`;
+    const artifactAt = (path: string) => work.artifacts.find(a => a.revisions.some(r => r.path === path));
+    const definition = artifactAt("source/world.json");
+    const transcript = artifactAt(prefix+"transcript.jsonl");
+    if (definition?.currentRevisionId && transcript?.currentRevisionId) return;
+    const conflict = () => Object.assign(new Error("The saved world definition does not match its recorded opening."), {code:"PLAY_OPENING_RECOVERY_CONFLICT"});
+    const file = await readFile(join(this.worldDir(world.id), "world.json"));
+    const checksum = "sha256:" + createHash("sha256").update(file).digest("hex");
+    if (!definition?.revisions.some(r => r.checksum === checksum && (!definition.currentRevisionId || r.id === definition.currentRevisionId)) ||
+        work.language !== world.language || work.title !== world.title) throw conflict();
+    let opening = state, firstPresentation = presentation;
+    if (state.turn > 0) {
+      const ref = artifactAt(prefix+"checkpoints/before-turn-1.json");
+      if (!ref?.currentRevisionId || !transcript?.currentRevisionId) throw conflict();
+      const {bytes} = await readArtifactRevision({projectRoot:this.projectRoot, workId:work.id, artifactId:ref.id, revisionId:ref.currentRevisionId});
+      const checkpoint = PlayRunSnapshotSchema.parse(JSON.parse(bytes.toString("utf8")));
+      if (!checkpoint.presentation) throw conflict();
+      opening = PlayCurrentStateSchema.parse(JSON.parse(checkpoint.currentStateRaw));
+      firstPresentation = checkpoint.presentation;
+    }
+    if (opening.turn !== 0 || opening.worldId !== world.id || opening.runId !== runId || firstPresentation.turn !== 0 ||
+        opening.mode !== world.mode || opening.premise !== world.premise || opening.worldContract !== world.worldContract ||
+        opening.visualContract !== world.visualContract ||
+        (world.choiceCount !== undefined && firstPresentation.suggestedActions?.length !== world.choiceCount)) throw conflict();
+    const owned = ["source/world.json"];
+    if (state.turn === 0) {
+      const turns = await this.readTranscript(world.id,runId);
+      if (turns.length !== 1 || turns[0]!.role !== "assistant" || turns[0]!.content !== firstPresentation.sceneText ||
+          JSON.stringify(turns[0]!.suggestedActions) !== JSON.stringify(firstPresentation.suggestedActions)) throw conflict();
+      owned.push(...["play.db","state/current.json","transcript.jsonl","presentation.json","projections/scene.md","projections/state.md"].map(p=>prefix+p));
+    }
+    await syncWorkSourceArtifacts({projectRoot:this.projectRoot, workId:world.id, accept:true, acceptPaths:owned});
   }
 
   async ensureWorldDefinition(worldId: string): Promise<PlayWorld> {

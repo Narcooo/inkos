@@ -6,7 +6,7 @@ import type { BookConfig } from "../models/book.js";
 import type { ContextPackage } from "../models/input-governance.js";
 import type { Logger } from "../utils/logger.js";
 import type { LengthLanguage } from "../utils/length-metrics.js";
-import { reconcileChapterStateAfterReview } from "./chapter-state-recovery.js";
+import { reconcileChapterStateAfterReview, unavailableStateValidation } from "./chapter-state-recovery.js";
 import { loadRuntimeStateSnapshot } from "../state/runtime-state-store.js";
 import {
   renderChapterSummariesProjection,
@@ -57,15 +57,7 @@ export async function validateChapterTruthPersistence(params: {
   } catch (error) {
     params.logger?.warn(`State validation error for chapter ${params.chapterNumber}: ${String(error)}`);
     return {
-      validation: {
-        consistent: false,
-        reconciliationRequired: true,
-        observations: [{
-          code: "state-validation-unavailable",
-          summary: `State validation was unavailable: ${String(error)}`,
-          evidence: [],
-        }],
-      },
+      validation: unavailableStateValidation(error),
       persistenceOutput: await preserveCanonicalRuntimeState(params, persistenceOutput),
     };
   }
@@ -112,7 +104,7 @@ export async function validateChapterTruthPersistence(params: {
   };
 }
 
-async function preserveCanonicalRuntimeState(
+export async function preserveCanonicalRuntimeState(
   params: {
     readonly bookDir: string;
     readonly language: LengthLanguage;

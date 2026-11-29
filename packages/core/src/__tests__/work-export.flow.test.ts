@@ -132,7 +132,7 @@ it('resumes a failed continuation import from persisted progress and the pinned 
     await saveWorkManifest(root,createWorkManifest({id:'source',title:'Source',profileId:'script',language:'en'}));
     await mkdir(join(root,'works/source/source'),{recursive:true});
     const sourcePath='works/source/source/full.md';
-    await syncWorkSourceArtifacts({projectRoot:root,workId:'source',accept:true,writes:[{relativePath:sourcePath,content:'# Chapter 1: Arrival\n\nMira arrived.\n\n# Chapter 2: Departure\n\nMira left.\n'}]});
+    await syncWorkSourceArtifacts({projectRoot:root,workId:'source',accept:true,writes:[{relativePath:sourcePath,content:'# Chapter 1: Before\n\nAn earlier scene.\n\n# Chapter 2: Arrival\n\nMira arrived.\n\n# Chapter 3: Departure\n\nMira left.\n'}]});
     const pipeline=new PipelineRunner({projectRoot:root,model:'fixture',client:{} as never});
     const state=new StateManager(root);
     const imported=vi.spyOn(pipeline,'importChapters').mockImplementation(async input=>{
@@ -147,12 +147,17 @@ it('resumes a failed continuation import from persisted progress and the pinned 
       return{bookId:input.bookId,importedCount:1,totalWords:2,nextChapter:3};
     });
     const tool=createContinuationImportTool(pipeline,null,root);
-    const failure=await tool.execute('initial',{sourcePath,title:'Continuation',language:'en'}).catch(error=>error);
+    await expect(tool.execute('invalid',{sourcePath,title:'Continuation',targetChapters:2,sourceChapters:'all'})).rejects.toMatchObject({code:'CONTINUATION_TARGET_TOO_SMALL'});
+    await expect(loadWorkManifest(root,'continuation')).rejects.toMatchObject({code:'ENOENT'});
+    const failure=await tool.execute('initial',{sourcePath,sourceChapters:[2,3],title:'Continuation',language:'en'}).catch(error=>error);
     if(failure.code!=='WORKER_RESULT_INVALID')throw failure.cause??failure;
     expect(failure).toMatchObject({code:'WORKER_RESULT_INVALID',resultTool:'submit_selected_sources',recovery:{action:'adaptation__continuation_import',completedChapterCount:1,sourceChapterCount:2,parameters:{resumeFrom:2}}});
     const workId=failure.recovery.workId;
     const before=await loadWorkManifest(root,workId);
     await syncWorkSourceArtifacts({projectRoot:root,workId:'source',accept:true,writes:[{relativePath:sourcePath,content:'# Chapter 1: Changed\n\nA new manuscript.\n'}]});
+    expect(before.metadata.continuationSource).toMatchObject({chapters:[2,3],status:'pending'});
+    await expect(tool.execute('widen',{bookId:workId,sourcePath,sourceChapters:'all',resumeFrom:2})).rejects.toMatchObject({code:'CONTINUATION_SOURCE_CHANGED'});
+    await expect(tool.execute('repeat-committed',{bookId:workId,sourcePath,resumeFrom:1})).rejects.toMatchObject({code:'CONTINUATION_RESUME_POSITION',recovery:{parameters:{resumeFrom:2}}});
     const pinned=before.lineage[0]!;
     await createImportChaptersTool(pipeline,workId,root).execute('resume',{resumeFrom:2,source:{workId:pinned.sourceWorkId,artifactId:pinned.sourceArtifactId!}});
     expect(imported.mock.calls[1]![0]).toMatchObject({resumeFrom:2,chapters:[{title:'Arrival',content:'Mira arrived.'},{title:'Departure',content:'Mira left.'}]});

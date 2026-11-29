@@ -34,6 +34,7 @@ export function useSessionEvents(
     );
     if (!activeSessionId || !activeSession || !target || activeSession.isChatStreaming || activeSession.isStreaming) return;
     if (!["chat", "book", "book-create", "work-chat", "film-author"].includes(route.page)) return;
+    if((route.page==="book"||route.page==="work-chat")&&route.sessionId&&route.sessionId!==activeSessionId)return;
     const routeWorkId = route.page === "work-chat" ? route.workId : route.page === "book" ? route.bookId : undefined;
     if (routeWorkId && routeWorkId !== target.fromWorkId && routeWorkId !== target.workId) return;
     useChatStore.setState(state => ({ sessions: updateSession(state.sessions, activeSessionId, () => ({ pendingWorkTarget: undefined })) }));

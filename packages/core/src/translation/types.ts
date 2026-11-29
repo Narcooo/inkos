@@ -192,6 +192,7 @@ export interface RunTranslationProjectResult {
 }
 
 export interface TranslationExportResult {
+  readonly exportOutput: {readonly path:string;readonly checksum:string};
   readonly exportSourcePaths: readonly string[];
   readonly outputPath: string;
   readonly format: TranslationExportFormat;

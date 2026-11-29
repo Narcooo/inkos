@@ -114,10 +114,11 @@ it('checks explicit draft bounds before story-state settlement and resumes the s
   'Mara quietly returns the borrowed key and waits alone beside the locked door.',
   'Mara returns the borrowed key and waits alone beside the locked door while the owner checks it.',
   'Mara quietly returns the borrowed key and waits beside the door.',
- ];let draftIndex=0,repairIndex=0;
+ ];let draftIndex=0,repairIndex=0;const repairFeedback:string[]=[];
  const server=createServer(async(req,res)=>{
   const chunks:Buffer[]=[];for await(const c of req)chunks.push(Buffer.from(c));const body=JSON.parse(Buffer.concat(chunks).toString());const name=body.tools[0].function.name;calls.push(name);
-  const args=name==='submit_chapter_draft'?{title:'Return',content:drafts[draftIndex++]}:name==='submit_revised_chapter'?{revisedContent:[drafts[0],drafts[1],drafts[2],drafts[3]][repairIndex++]}:{postSettlement:'The key is returned.',factOps:{upsert:[],expire:[]},hookOps:{upsert:[],mention:[],resolve:[],defer:[]},newHookCandidates:[],chapterSummary:{title:'Return',characters:'Mara',events:'The key is returned.',stateChanges:'',hookActivity:'',mood:'calm',chapterType:'resolution'}};
+  for(const msg of body.messages)if(msg.role==='tool'){const data=JSON.parse(msg.content);if(data.code)repairFeedback.push(data.code);}
+  const args=name==='submit_chapter_draft'?{title:'Return',content:drafts[draftIndex++]}:name==='submit_revised_chapter'?{revisedContent:[drafts[0],drafts[1],drafts[2],drafts[3]!.replace('borrowed','\uFFFD\uFFFD\uFFFD'),drafts[3]][repairIndex++]}:{postSettlement:'The key is returned.',changeIds:[],title:'Return',characters:'Mara',events:'The key is returned.',stateChanges:'',hookActivity:'',mood:'calm',chapterType:'resolution'};
   res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'draft-'+calls.length,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]}));
  });server.listen(0,'127.0.0.1');await once(server,'listening');
  try{
@@ -134,8 +135,10 @@ it('checks explicit draft bounds before story-state settlement and resumes the s
   expect((await loadRuntimeStateSnapshot(root)).manifest.lastAppliedChapter).toBe(0);
   const adjustedSpec={...lengthSpec,target:9};
   const restored=await chapterRevisionCandidate({...identity,lengthSpec:adjustedSpec});expect(restored.current()).toMatchObject({title:'Return',count:13,distance:1});
-  const output=await writer.writeChapter({...input,lengthSpec:adjustedSpec,candidateDraft:restored.current(),onCandidate:async draft=>restored.record(draft.content,draft.title)});
-  expect(output.wordCount).toBe(11);expect(calls.slice(4)).toEqual(['submit_revised_chapter','submit_runtime_state_delta']);
+  const output=await writer.writeChapter({...input,lengthSpec:adjustedSpec,candidateDraft:restored.current(),onCandidate:async draft=>{expect(draft.content.includes('\uFFFD')).toBe(false);await restored.record(draft.content,draft.title);}});
+  expect(repairFeedback).toContain('CHAPTER_REPAIR_TEXT_DAMAGED');
+  expect(output.content).toBe(drafts[3]);
+  expect(output.wordCount).toBe(11);expect(calls.slice(4)).toEqual(['submit_revised_chapter','submit_revised_chapter','submit_runtime_state_delta']);
   await writer.saveChapter(root,output,'en',[{number:1,title:output.title,wordCount:output.wordCount,createdAt:now,updatedAt:now,observations:[],provenance:'generated',lengthSpec}]);await restored.complete();
   expect((await loadRuntimeStateSnapshot(root)).manifest.lastAppliedChapter).toBe(1);
   expect((await chapterRevisionCandidate(identity)).current()).toBeUndefined();

@@ -4,6 +4,7 @@ import { numberSourceLines, sourceLineBodies } from "../utils/source-text.js";
 export const ObservationSchema = z.object({
   code: z.string().min(1),
   summary: z.string().min(1),
+  reviewQuestion: z.string().min(1).optional(),
   evidence: z.array(z.string()).default([]),
   category: z.enum(["execution", "quality", "scope"]).optional(),
   assessment: z.enum(["issue", "resolved", "unavailable", "observation"]).optional(),
@@ -47,21 +48,27 @@ export function resolveObservationSources<T extends ReviewSourceSubmission>(obse
   return resolved;
 }
 
+/** At least one cited source must belong to each of the specified groups. */
+export function citesSourceGroups(refs: ReadonlyArray<{sourceId: string}>, groups: ReadonlyArray<ReadonlySet<string>>): boolean {
+  return groups.every(group => refs.some(ref => group.has(ref.sourceId)));
+}
+
 export function validateObservationSources(observations: ReadonlyArray<Observation>, sources: ReadonlyMap<string, string>): void {
-  const issues: Array<{code: string; path: string; observationCode: string; sourceId?: string; quote?: string}> = [];
+  const issues: Array<{code: string; path: string; observationCode: string; sourceId?: string; quote?: string; matchingSourceIds?: string[]}> = [];
   for (const [index, observation] of observations.entries()) {
     if (!observation.sourceRefs?.length && observation.assessment !== "unavailable") issues.push({code:"REVIEW_SOURCE_REQUIRED",path:`/observations/${index}/sourceRefs`,observationCode:observation.code});
     for (const [referenceIndex, reference] of (observation.sourceRefs ?? []).entries()) {
       if (!sources.get(reference.sourceId)?.includes(reference.quote)) issues.push({
         code:"REVIEW_SOURCE_MISMATCH",path:`/observations/${index}/sourceRefs/${referenceIndex}`,observationCode:observation.code,
         sourceId:reference.sourceId,quote:reference.quote.slice(0,1000),
+        matchingSourceIds:[...sources].filter(([, text]) => text.includes(reference.quote)).map(([id]) => id),
       });
     }
   }
   if (issues.length > 0) {
     const code = issues[0]!.code;
     const details = {code,issues:issues.slice(0,16),issueCount:issues.length,sourceIds:[...sources.keys()],
-      instruction:"Use exact excerpts from the named source for these references, or withdraw unsupported findings. Keep valid references unchanged."};
+      instruction:"Check the named source. Use an exact excerpt or a numbered line range from the supporting source, or withdraw unsupported findings. Keep valid references unchanged."};
     throw Object.assign(new Error(JSON.stringify(details)),details);
   }
 }

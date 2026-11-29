@@ -39,6 +39,14 @@ describe("hash route", () => {
       expect(parseHash("#/work-chat/demo/script")).toEqual({ page: "work-chat", workId: "demo", profileId: "script" });
     });
 
+    it("restores the addressed historical session on book and Work chat routes",()=>{
+      const routes=[
+        {page:"book",bookId:"老影院",sessionId:"prior-edit"} as const,
+        {page:"work-chat",workId:"老影院",profileId:"longform-novel",sessionId:"prior-edit"} as const,
+      ];
+      for(const route of routes)expect(parseHash(routeToHash(route)!)).toEqual(route);
+    });
+
     it("parses config as services (redirect)", () => {
       expect(parseHash("#/config")).toEqual({ page: "services" });
     });

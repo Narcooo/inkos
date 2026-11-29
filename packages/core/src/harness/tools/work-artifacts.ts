@@ -9,8 +9,10 @@ import { syncWorkSourceArtifacts } from "../source-sync.js";
 import { readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { readArtifactRevision } from "../artifact-reader.js";
+import {storyboardCompanionsForWrite,type StoryboardPromptUpdate} from "../storyboard-prompts.js";
 import { changedSourceRegion } from "../../utils/source-text.js";
 import JSZip from 'jszip';
+import type {AtomicFileWrite} from "../../utils/atomic-file-set.js";
 import {RelativeArtifactPathSchema} from '../contracts.js';
 
 const ExportWorkParams = Type.Object({
@@ -37,7 +39,7 @@ export function createExportWorkTool(projectRoot: string, workId: string): Agent
         writes: [{ relativePath: `works/${workId}/${outputPath}`, content: bytes }],
       });
       return { content: [{ type: "text", text: `Exported ${work.title}: works/${workId}/${outputPath}` }],
-        details: { kind: "work_exported", workId, sourceArtifactId: artifact!.id, sourceRevisionId: revision.id, path: outputPath } };
+        details: { kind: "work_exported", workId, sourceArtifactId: artifact!.id, sourceRevisionId: revision.id, path: outputPath, exportOutput:{path:outputPath,checksum:revision.checksum} } };
     },
   };
 }
@@ -89,6 +91,7 @@ const ReplaceWorkArtifactParams = Type.Object({
 export function createReplaceWorkArtifactTool(
   projectRoot: string,
   workId: string,
+  storyboardUpdate?: StoryboardPromptUpdate,
 ): AgentTool<typeof ReplaceWorkArtifactParams> & { readonly artifactsCommitted: true } {
   return {
     artifactsCommitted: true,
@@ -121,6 +124,8 @@ export function createReplaceWorkArtifactTool(
         throw Object.assign(new Error("Source changed since its registered revision"), { code: "ARTIFACT_REVISION_CONFLICT" });
       }
       const writes = validatedArtifactWrites(work, current.path, params.content, profile,currentContent);
+      const related=await storyboardCompanionsForWrite(projectRoot,work,profile,current.path,params.content,storyboardUpdate);
+      writes.push(...related.writes);
       const updated = await syncWorkSourceArtifacts({ projectRoot, workId, accept: true, writes, acceptPaths:writes.map(write=>write.relativePath.slice(`works/${workId}/`.length)),
         ...(current.path === "source/final/short-story.json" ? { title: JSON.parse(params.content).storyTitle } : {}),
       });
@@ -130,6 +135,7 @@ export function createReplaceWorkArtifactTool(
         content: [{ type: "text", text: `Replaced ${current.path} in "${work.title}".` }],
         details: {
           kind: "work_artifact_replaced",
+          ...related.details,
           workId,
           artifactId: artifact.id,
           previousRevisionId: current.id,
@@ -165,14 +171,16 @@ export function createAdoptWorkRevisionTool(projectRoot: string, workId: string)
       const bytes = await readFile(join(projectRoot, "works", workId, revision.snapshotPath ?? revision.path));
       if (`sha256:${createHash("sha256").update(bytes).digest("hex")}` !== revision.checksum) throw Object.assign(new Error("Revision snapshot does not match recorded content"), { code: "ARTIFACT_SNAPSHOT_UNAVAILABLE" });
       const currentBytes=artifact.currentRevisionId?(await readArtifactRevision({projectRoot,workId,artifactId:artifact.id,revisionId:artifact.currentRevisionId})).bytes:undefined;
-      const writes = revision.contentType.startsWith("text/") || revision.contentType === "application/json"
+      const writes:AtomicFileWrite[] = revision.contentType.startsWith("text/") || revision.contentType === "application/json"
         ? validatedArtifactWrites(work, revision.path, bytes.toString("utf8"), profile,currentBytes?.toString("utf8"))
         : [{ relativePath: join("works", workId, revision.path), content: bytes }];
+      const related=await storyboardCompanionsForWrite(projectRoot,work,profile,revision.path,bytes.toString("utf8"));
+      writes.push(...related.writes);
       await syncWorkSourceArtifacts({ projectRoot, workId, accept: true, writes,
         ...(revision.path === "source/final/short-story.json" ? { title: JSON.parse(bytes.toString("utf8")).storyTitle } : {}),
       });
       return { content: [{ type: "text", text: `Adopted revision ${revision.id}.` }], details: {
-        kind: "work_revision_adopted", workId, artifactId: artifact.id, revisionId: revision.id, previousRevisionId: artifact.currentRevisionId,
+        kind: "work_revision_adopted", ...related.details, workId, artifactId: artifact.id, revisionId: revision.id, previousRevisionId: artifact.currentRevisionId,
       } };
     },
   };

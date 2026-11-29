@@ -7,8 +7,16 @@ export function ownsWorkMutation(root: string, workId: string): boolean { return
 export async function withWorkMutationScope<T>(root: string, workId: string, acquire: () => Promise<() => Promise<void>>, task: () => Promise<T>): Promise<T> {
   if (ownsWorkMutation(root, workId)) return task();
   const release = await acquire();
-  try { return await owners.run(new Set([...(owners.getStore() ?? []), key(root, workId)]), task); }
-  finally { await release(); }
+  let result: T;
+  try {
+    result = await owners.run(new Set([...(owners.getStore() ?? []), key(root, workId)]), task);
+  } catch (failure) {
+    try { await release(); }
+    catch (cleanup) { throw new AggregateError([failure,cleanup],"Work mutation and lock release both failed.",{cause:failure}); }
+    throw failure;
+  }
+  await release();
+  return result;
 }
 
 /** Share the same queue for whole actions and short snapshot/commit phases. */

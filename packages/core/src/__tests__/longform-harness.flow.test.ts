@@ -1,3 +1,4 @@
+import {chapterReviewContentHash} from "../utils/chapter-review-hash.js";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import {readFileSync} from 'node:fs';
 import { tmpdir } from "node:os";
@@ -89,12 +90,12 @@ describe("long-form harness mini-flow", () => {
     const revise=vi.spyOn(ReviserAgent.prototype,'reviseChapter');
     const calls:string[]=[];let failProjection=false;
     const server=createServer(async(req,res)=>{
-      const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString());const name=body.tools[0].function.name;calls.push(name);
+      const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString());const name=settlementFixtureTool(body);calls.push(name);
       const delta=chapterOutput(1).runtimeStateDelta!;const {chapter:_chapter,...summary}=delta.chapterSummary!;
       const args=name==='submit_chapter_length_bounds'?{target:0,minimum:0,maximum:0,sourceQuote:''}
-        :name==='submit_edit_location'?{kind:'paragraphs',boundary:'last',count:1,targets:[]}
+        :name==='submit_edit_location'?{location:{kind:'paragraphs',boundary:'last',count:1}}
         :name==='submit_chapter_range_replacements'?{selection_0_text:replacement}
-        :{postSettlement:'The witness is outside.',factOps:failProjection?'{malformed}':delta.factOps,hookOps:delta.hookOps,newHookCandidates:[],chapterSummary:{...summary,title:'Return'}};
+        :name==='record_chapter_fact'?delta.factOps.upsert[0]:{...summary,title:'Return',postSettlement:'The witness is outside.',changeIds:failProjection?'{malformed}':[1]};
       res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'resume-'+calls.length,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]}));
     });server.listen(0,'127.0.0.1');await once(server,'listening');
     try{
@@ -116,6 +117,59 @@ describe("long-form harness mini-flow", () => {
       expect((await loadRuntimeStateSnapshot(bookDir)).manifest.lastAppliedChapter).toBe(1);
       await expect(readFile(join(root,'.inkos/chapter-revision-candidates',id,'1.json'))).rejects.toMatchObject({code:'ENOENT'});
     }finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  },20000);
+
+  it('rechecks cited findings on an unchanged chapter and releases the old checks after its prose changes',async()=>{
+    const root=await tempRoot(),bookId='museum',state=new StateManager(root),now=new Date().toISOString();
+    await saveWorkManifest(root,createWorkManifest({id:bookId,title:'Inventory',profileId:'longform-novel',language:'en'}));
+    await state.saveBookConfig(bookId,{id:bookId,title:'Inventory',genre:'general',platform:'other',status:'active',
+      targetChapters:1,chapterWordCount:1000,language:'en',createdAt:now,updatedAt:now});
+    const dir=state.bookDir(bookId);await mkdir(join(dir,'story'),{recursive:true});await mkdir(join(dir,'chapters'),{recursive:true});
+    await writeFile(join(dir,'story/book_rules.md'),'Review museum records.');
+    vi.spyOn(ComposerAgent.prototype,'selectTaskContext').mockResolvedValue({chapter:1,selectedContext:[]});
+    const prose='The curator labels a pair of paintings: Dawn, Noon, and Dusk.\nThe inventory assigns all three to Gallery B.';
+    const targetHash=chapterReviewContentHash(prose,1);
+    const prior=(code:string,summary:string)=>({code,summary,category:'quality' as const,assessment:'issue' as const,targetHash,
+      evidence:[],sourceRefs:[{sourceId:'chapter-1',quote:prose.split('\n')[0]!}]});
+    await state.saveChapterIndex(bookId,[{number:1,title:'Inventory',provenance:'imported',wordCount:20,createdAt:now,updatedAt:now,observations:[
+      prior('COUNT','Does the label agree with the number of paintings listed?'),
+      prior('ROOM','Does the inventory omit the room?'),
+      {...prior('EARLIER','A prior edition had a missing label.'),targetHash:'sha256:old'},
+    ]}]);
+    const publish=(body:string)=>syncWorkSourceArtifacts({projectRoot:root,workId:bookId,accept:true,
+      writes:[{relativePath:'works/museum/source/chapters/0001_Inventory.md',content:'# Chapter 1: Inventory\n\n'+body+'\n'}]});
+    const initial=await publish(prose);
+    const seen:Array<Record<string,string>>=[],feedback:string[]=[];
+    const server=createServer(async(req,res)=>{
+      const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString());
+      const jsonMessages=body.messages.filter((m:{role:string;content:unknown})=>m.role==='user'&&typeof m.content==='string'&&m.content.startsWith('{')).map((m:{content:string})=>JSON.parse(m.content));
+      const checks=jsonMessages.find((v:{reviewQuestions?:Record<string,string>})=>v.reviewQuestions)?.reviewQuestions;
+      seen.push(checks??{});
+      for(const m of body.messages.filter((m:{role:string})=>m.role==='tool')){const r=JSON.parse(m.content);if(r.code)feedback.push(r.code);}
+      const call=(name:string,args:unknown,id:string)=>({id,type:'function',function:{name,arguments:JSON.stringify(args)}});
+      const refs=(line:number)=>[{sourceId:'chapter-1',startLine:line,endLine:line}];
+      const calls=seen.length===2?[
+        call('record_review_observation',{code:'COUNT',summary:'A pair lists three names.',category:'quality',assessment:'issue',sourceRefs:refs(1)},'count'),
+        call('record_review_observation',{code:'ROOM',summary:'The room is given.',category:'quality',assessment:'resolved',sourceRefs:refs(2)},'room'),
+      ]:[call('submit_chapter_review',{summary:'Reviewed.',observationCodes:seen.length===3?['COUNT','ROOM']:[]},'final-'+seen.length)];
+      res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:calls}}]}));
+    });
+    server.listen(0,'127.0.0.1');await once(server,'listening');
+    try {
+      const client=createLLMClient({provider:'openai',service:'custom',configSource:'studio',model:'fixture',apiKey:'fixture',apiFormat:'chat',stream:false,thinkingBudget:0,
+        baseUrl:`http://127.0.0.1:${(server.address() as {port:number}).port}/v1`});
+      const runner=new PipelineRunner({client,model:'fixture',projectRoot:root});
+      const review=await runner.reviewChapter(bookId,1);
+      expect(feedback).toContain('REVIEW_QUESTIONS_UNANSWERED');
+      expect(Object.keys(seen[0]!).sort()).toEqual(['COUNT','ROOM']);
+      expect(review.observations).toMatchObject([{code:'COUNT',assessment:'issue',targetHash},{code:'ROOM',assessment:'resolved',targetHash}]);
+      expect((await state.loadChapterIndex(bookId))[0]!.observations).toEqual(review.observations);
+      const chapter=(w:typeof initial)=>w.artifacts.find(a=>a.kind==='chapter')!.currentRevisionId;
+      expect(chapter(await loadWorkManifest(root,bookId))).toBe(chapter(initial));
+      const corrected=await publish(prose.replace('a pair of','three'));expect(chapter(corrected)).not.toBe(chapter(initial));
+      await runner.reviewChapter(bookId,1);
+      expect(seen.at(-1)).toEqual({});expect((await state.loadChapterIndex(bookId))[0]!.observations).toEqual([]);
+    } finally {server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
   },20000);
 
   it('reviews and replays an imported chapter without replanning its story or advancing its state twice',async()=>{
@@ -142,10 +196,10 @@ describe("long-form harness mini-flow", () => {
     let calls=0;
     const server=createServer(async(req,res)=>{
       const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      const name=body.tools[0].function.name;
+      const name=settlementFixtureTool(body);
       const delta=chapterOutput(1).runtimeStateDelta!;
       const {chapter:_chapter,...summary}=delta.chapterSummary!;
-      const result=name==='submit_chapter_review'?{summary:'Reviewed the chapter.',observations:[{code:'DEPARTURE',assessment:'issue',category:'quality',summary:'Clarify the departure.',sourceRefs:[{sourceId:'chapter-1',startLine:1,endLine:1}]}]}:{postSettlement:'The witness leaves.',factOps:delta.factOps,hookOps:delta.hookOps,newHookCandidates:[],chapterSummary:summary};
+      const result=name==='submit_chapter_review'?{summary:'Reviewed the chapter.',observations:[{code:'DEPARTURE',assessment:'issue',category:'quality',summary:'Clarify the departure.',sourceRefs:[{sourceId:'chapter-1',startLine:1,endLine:1}]}]}:name==='record_chapter_fact'?delta.factOps.upsert[0]:{...summary,postSettlement:'The witness leaves.',changeIds:[1]};
       calls++;res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:fixtureToolCalls(name,result,'settle-'+calls,body.messages)}}]}));
     });
     server.listen(0,'127.0.0.1');await once(server,'listening');
@@ -175,7 +229,7 @@ describe("long-form harness mini-flow", () => {
         recovery:{action:'workspace__inspect_work',parameters:{workId:'replay'},nextChapterNumber:2,
           requestedRange:{startChapterNumber:1,endChapterNumber:2}},
       });
-      expect(calls).toBe(1);
+      expect(calls).toBe(2);
       expect(await readFile(join(bookDir,'chapters/0001_Departure.md'))).toEqual(source);
       expect((await state.loadChapterIndex('replay')).map(c=>c.number)).toEqual([1]);
       const authorRequest='Review this existing chapter and preserve its prose.';
@@ -199,7 +253,7 @@ describe("long-form harness mini-flow", () => {
       expect((await state.loadChapterIndex('replay')).map(c=>c.number)).toEqual([1]);
       expect(await readFile(planPath)).toEqual(plan);
       expect(composer.mock.calls.map(([request])=>request.chapterNumber)).toEqual([1,1,1,1,1]);
-      expect(calls).toBe(4);
+      expect(calls).toBe(6);
     }finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
   },20000);
 
@@ -418,4 +472,11 @@ function chapterOutput(chapterNumber: number): WriteChapterOutput {
     updatedChapterSummaries: `| ${chapterNumber} | witness leaves |`,
     runtimeStateApplied: true,
   };
+}
+
+function settlementFixtureTool(body:{tools:{function:{name:string}}[];messages:{role:string;content:unknown}[]}) {
+  const name=body.tools[0]!.function.name;
+  if(name!=='submit_runtime_state_delta')return name;
+  const hasReceipt=body.messages.some(message=>message.role==='tool'&&typeof message.content==='string'&&JSON.parse(message.content).changeId===1);
+  return hasReceipt?name:'record_chapter_fact';
 }

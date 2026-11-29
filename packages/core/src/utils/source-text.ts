@@ -40,6 +40,21 @@ export function changedSourceRegion(before: string, after: string, maxCharsPerSi
   return {scope: 'contiguous_changed_region', before: region(oldLines, oldEnd), after: region(newLines, newEnd)};
 }
 
+/** Display a prior edition alongside a complete current one. Equal lines can
+ * reference the current edition; citations still address the original source. */
+export function priorReviewLines(prior:string,currentId:string,change:ReturnType<typeof changedSourceRegion>){
+  const lines=splitSourceLines(prior);
+  const prefix=change.before.startLine-1;
+  const end=prefix+change.before.lineCount;
+  const sharedLines=[];
+  if(prefix)sharedLines.push({priorStart:1,currentStart:1,count:prefix});
+  if(end<lines.length)sharedLines.push({priorStart:end+1,currentStart:change.after.startLine+change.after.lineCount,count:lines.length-end});
+  const full={numberedLines:numberSourceLines(prior)};
+  if(!sharedLines.length)return full;
+  const view={sameLinesAs:currentId,sharedLines,numberedChangedLines:numberSourceLines(lines.slice(prefix,end).join(''),change.before.startLine)};
+  return JSON.stringify(view).length<JSON.stringify(full).length?view:full;
+}
+
 /** Measurements describe the full supplied source, including headings and markup. */
 export function measureSourceText(source: string) {
   return {

@@ -6,6 +6,8 @@ import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {Value} from '@sinclair/typebox/value';
 import {expect,it} from 'vitest';
+import {RequestDeliveryLedger} from '../agent/request-delivery.js';
+import {createSourceBindingCheck} from '../agent/creation-source-binding.js';
 import {createLLMClient} from '../llm/provider.js';
 import {PipelineRunner} from '../pipeline/runner.js';
 import {createWorkManifest,saveWorkManifest,loadWorkManifest} from '../harness/work-store.js';
@@ -94,6 +96,51 @@ it('delivers the registered short-story reference to the planner and retains its
     for(const text of [method.skill.body,...method.resources.map(resource=>resource.body)]){
       expect(calls.every(call=>call.messages.some((message:any)=>message.role==='system'&&message.content.includes(text.trim())))).toBe(true);
     }
+  }finally{
+    server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));
+    await rm(root,{recursive:true,force:true});
+  }
+},20000);
+
+it.each([true,false])('retains the requested sources across rejected creation and retry (delegated quote present: %s)',async(declared)=>{
+  const root=await mkdtemp(join(tmpdir(),'inkos-bound-originals-'));
+  const request='Bind only the analysis and the original from Paper archive. Leave the unused note out.';
+  const quote='Bind only the analysis and the original from Paper archive.';
+  let calls=0;
+  const server=createServer(async(req,res)=>{
+    const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));
+    const api=JSON.parse(Buffer.concat(chunks).toString());
+    const catalog=JSON.parse(api.messages.find((m:{role:string})=>m.role==='user').content).catalog;
+    const files=catalog.find((w:{workId:string})=>w.workId==='library').files as {index:number;path:string}[];
+    const index=(name:string)=>files.find(f=>f.path==='source/'+name)!.index;
+    calls++;
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'members',type:'function',function:{
+      name:'select_required_text_sources',arguments:JSON.stringify({required:[index('analysis.md'),index('original.txt')],excluded:[index('unused.txt')],bindingQuote:quote,exclusionQuote:'Leave the unused note out.'}),
+    }}]}}]}));
+  });server.listen(0,'127.0.0.1');await once(server,'listening');
+  try {
+    const client=createLLMClient({service:'custom',provider:'openai',configSource:'studio',model:'fixture',apiKey:'fixture',baseUrl:`http://127.0.0.1:${(server.address() as {port:number}).port}/v1`,apiFormat:'chat',stream:false,thinkingBudget:0});
+    const pipeline=new PipelineRunner({projectRoot:root,client,model:'fixture'});
+    await saveWorkManifest(root,createWorkManifest({id:'library',title:'Paper archive',profileId:'short-fiction',language:'en'}));
+    await mkdir(join(root,'works/library/source'),{recursive:true});
+    const parent=await syncWorkSourceArtifacts({projectRoot:root,workId:'library',accept:true,writes:['analysis.md','original.txt','unused.txt'].map((name,i)=>({relativePath:'works/library/source/'+name,content:`Reference ${i}.`}))});
+    const refs=parent.artifacts.map(a=>({workId:parent.id,artifactId:a.id,revisionId:a.currentRevisionId!}));
+    const registry=createProductionCapabilityRegistry({pipeline,projectRoot:root,sessionId:'flow',profileId:'workspace-default',work:null,language:'en',playWorldExists:false,sameSessionProposal:false,allowSystemFileRead:false});
+    let ledger=new RequestDeliveryLedger(request);ledger.initialize({sourceBindingQuote:declared?quote:null,reviewQuote:null,exportQuote:null});
+    let saved:ReturnType<RequestDeliveryLedger['snapshot']> | undefined;
+    const buildTool=()=>createProfileWorkTools(root,registry,createSourceBindingCheck(root,client,ledger,async()=>{saved=ledger.snapshot();})).find(t=>t.name==='create_work')!;
+    let tool=buildTool();
+    const params={workId:'new',title:'The guest',profileId:'short-fiction',intent:'Rework the selected archive materials.'};
+    await expect(tool.execute('omit',{...params,sources:[refs[0]!]})).rejects.toMatchObject({code:'CREATION_SOURCE_BINDING_MISMATCH',missing:[{artifactId:refs[1]!.artifactId}]});
+    await expect(loadWorkManifest(root,'new')).rejects.toMatchObject({code:'ENOENT'});
+    expect(saved?.creationBindings).toHaveLength(1);
+    ledger=new RequestDeliveryLedger(request,saved);
+    tool=buildTool();
+    await expect(tool.execute('extra',{...params,sources:refs})).rejects.toMatchObject({code:'CREATION_SOURCE_BINDING_MISMATCH',excluded:[{artifactId:refs[2]!.artifactId}]});
+    await tool.execute('correct',{...params,sources:refs.slice(0,2)});
+    const work=await loadWorkManifest(root,'new');expect(work.lineage.map(l=>l.sourceRevisionId)).toEqual(refs.slice(0,2).map(r=>r.revisionId));
+    expect(calls).toBe(1);
   }finally{
     server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));
     await rm(root,{recursive:true,force:true});

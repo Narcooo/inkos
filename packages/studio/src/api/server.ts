@@ -7,9 +7,11 @@ import { gzipSync } from "node:zlib";
 import { randomUUID } from "node:crypto";
 import { recoverSessionAfterAgentFailure, workSessionResponseMetadata } from "./work-session.js";
 import { ChatRequestStore } from "./chat-request-store.js";
-import type { ChatAttachmentPayload, StudioCompletionStatus } from "../shared/session-request.js";
+import type { ChatAttachmentPayload, StudioCompletionStatus, StudioChatRequestSnapshot } from "../shared/session-request.js";
 import {
   StateManager,
+  inspectPackageSources,
+  isWorkPackagePath,
   recoverAtomicFileSets,
   commitAtomicFileSet,
   PipelineRunner,
@@ -68,6 +70,7 @@ import {
   resolveCoverProviderPreset,
   SessionKindSchema,
   normalizeActionSource as normalizeCoreActionSource,
+  samePlayChoice,
   normalizeActionPayload as normalizeCoreActionPayload,
   normalizePlayMode as normalizeCorePlayMode,
   normalizeRequestedIntent as normalizeCoreRequestedIntent,
@@ -1000,6 +1003,10 @@ function formatAgentFailure(
   origin: "model" | "host" = "host",
 ): { readonly code: string; readonly message: string; readonly status: 409 | 500 | 502 } {
   const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof Error && "code" in error && typeof error.code === "string"
+      && ["PLAY_CHOICE_STALE", "PLAY_CHOICE_MISMATCH", "PLAY_CHOICE_SCOPE_INVALID", "SESSION_ACTION_UNAVAILABLE"].includes(error.code)) {
+    return { code: error.code, message, status: 409 };
+  }
   if (error instanceof Error && error.name === "BookWriteLockError") {
     return { code: "BOOK_BUSY", message, status: 409 };
   }
@@ -2811,13 +2818,14 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
         workId: id,
         artifactId: artifact.id,
         revision,
+        ...(isWorkPackagePath(revision.path) ? { packageSources: await inspectPackageSources(work, bytes) } : {}),
         ...(textLike
           ? { content: bytes.toString("utf-8") }
           : { dataUrl: `data:${revision.contentType};base64,${bytes.toString("base64")}` }),
       });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      return c.json({ error: error instanceof Error ? error.message : String(error) }, code === "ENOENT" ? 404 : 400);
+      return c.json({ error: error instanceof Error ? error.message : String(error), code }, code === "ENOENT" ? 404 : code === "DELIVERY_ARCHIVE_INVALID" ? 409 : 400);
     }
   });
 
@@ -4603,7 +4611,8 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
         const saved = previous?.snapshot ?? await chatRequestStore.load(sessionId);
         const interrupted = !previous && saved?.status === 'running';
         if (!saved || typeof body.retryOfRequestId !== 'string' || saved.requestId !== body.retryOfRequestId
-          || (saved.status !== 'failed' && !interrupted) || saved.retry?.text !== body.instruction) {
+          || (saved.status !== 'failed' && !interrupted) || saved.retry?.text !== body.instruction
+          || !samePlayChoice(saved.retry?.options?.actionPayload?.playChoice, body.actionPayload?.playChoice)) {
           throw new ApiError(409, 'CHAT_RETRY_CONFLICT', 'The failed submission no longer matches this retry. Reload the saved request.');
         }
         if (saved.baselineWork === undefined) throw new ApiError(409, 'CHAT_RETRY_BASELINE_UNAVAILABLE', 'The original revision inventory is unavailable for this older request. Send a new instruction against the current version.');
@@ -4617,7 +4626,7 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       await chatRequestStore.save(request.snapshot);
       await next();
     } finally {
-      const response = await c.res.clone().json().catch(() => null) as { error?: string | { code?: string; message?: string }; completionStatus?: StudioCompletionStatus } | null;
+      const response = await c.res.clone().json().catch(() => null) as { error?: string | { code?: string; message?: string }; completionStatus?: StudioCompletionStatus; blockedEpisode?: StudioChatRequestSnapshot["blockedEpisode"] } | null;
       const failure = response?.error;
       const error = failure ? {
         code: typeof failure === "object" ? failure.code ?? "CHAT_REQUEST_FAILED" : "CHAT_REQUEST_FAILED",
@@ -4629,6 +4638,7 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
         completedAt: Date.now(),
         error,
         completionStatus: response?.completionStatus,
+        ...(response?.blockedEpisode ? { blockedEpisode: response.blockedEpisode } : {}),
       };
       if (request.snapshot.status !== "failed") request.snapshot = { ...request.snapshot, retry: undefined };
       if (!deletedSessionIds.has(sessionId)) await chatRequestStore.save(request.snapshot);
@@ -4693,6 +4703,9 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
     const actionSource = normalizeStudioActionSource(reqActionSource);
     const requestedIntent = normalizeStudioRequestedIntent(reqRequestedIntent);
     const actionPayload = normalizeStudioActionPayload(reqActionPayload);
+    if (actionPayload?.playChoice && (actionSource !== "button" || requestedIntent || Object.keys(actionPayload).length !== 1)) {
+      throw new ApiError(400, "PLAY_CHOICE_SCOPE_INVALID", "A scene choice supports one button action.");
+    }
     const requestedSkills = normalizeStudioSkillIdList(reqRequestedSkills, "requestedSkills");
     const disabledSkills = normalizeStudioSkillIdList(reqDisabledSkills, "disabledSkills");
     const attachments = await normalizeAgentAttachments(root, sessionId, reqAttachments);
@@ -5195,6 +5208,7 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
             await refreshBookSessionFromTranscript();
             broadcast('agent:error',{instruction,activeBookId:bookSession.bookId,sessionId:bookSession.sessionId,sessionKind:bookSession.sessionKind,error:message});
             return c.json({error:{code:'AGENT_TASK_INCOMPLETE',message},completionStatus:'blocked',response:message,
+              ...(continuation.blockedEpisode ? {blockedEpisode:continuation.blockedEpisode} : {}),
               session:workSessionResponseMetadata(bookSession),details:{toolExecutions:[exec,...continuedToolExecs]}},continuation.errorMessage?502:422);
           }
           await persistConfirmedTask(bookSession.sessionId, confirmedIntent, exec, sourceRequestId);
@@ -5434,6 +5448,7 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
         return c.json({
           error: { code: "AGENT_TASK_INCOMPLETE", message: result.completion.message },
           completionStatus: result.completion.status,
+          blockedEpisode: result.blockedEpisode,
           response: result.completion.message,
           session: workSessionResponseMetadata(bookSession),
           details: { toolExecutions: collectedToolExecs },
@@ -5460,7 +5475,7 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
           }
           const failure = formatAgentFailure(result.errorMessage, language, "model");
           return c.json({
-            error: { code: failure.code, message: failure.message },
+            error: { code: result.errorCode ?? failure.code, message: failure.message },
             response: failure.message,
             session: workSessionResponseMetadata(bookSession),
             details: { toolExecutions: collectedToolExecs },
@@ -5535,7 +5550,9 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       const msg = e instanceof Error ? e.message : String(e);
       broadcast("agent:error", { instruction, activeBookId, sessionId, sessionKind: reqSessionKind, error: msg });
 
-      const failure = formatAgentFailure(e, language, "host");
+      const hostFailure = formatAgentFailure(e, language, "host");
+      const failure = actionPayload?.playChoice && e instanceof Error && "code" in e && typeof e.code === "string"
+        ? { ...hostFailure, code: e.code } : hostFailure;
       let recoveredSession: Awaited<ReturnType<typeof loadBookSession>> = null;
       try {
         recoveredSession = await recoverSessionAfterAgentFailure(root, sessionId);

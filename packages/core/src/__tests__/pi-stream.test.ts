@@ -41,11 +41,11 @@ vi.mock("../utils/proxy-fetch.js", () => ({
     if(body.tools?.[0]?.function?.name==='submit_requested_operations'){
       const request=body.messages.findLast((m:any)=>m.role==='user').content;
       const operations:Record<string,unknown>={
-        'Resume the saved draft and deliver its requested cover.':{coverQuote:'deliver its requested cover.',preDraftReviewQuote:'',contentReviewQuote:'',exportQuote:''},
-        'Create the script and complete its review and export.':{coverQuote:'',preDraftReviewQuote:'',contentReviewQuote:'review and export.',exportQuote:'review and export.'},
-        'Create and export a script':{coverQuote:'',preDraftReviewQuote:'',contentReviewQuote:'',exportQuote:'export a script'},
+        'Resume the saved draft and deliver its requested cover.':{editSubjects:[],currentReviewSubjects:[],coverStorySourceQuote:'',playableExportQuote:'',packageQuote:'',generateCoverQuote:'',coverQuote:'deliver its requested cover.',sourceBindingQuote:'',sourceUseQuote:'',preDraftReviewQuote:'',contentReviewQuote:'',exportQuote:''},
+        'Create the script and complete its review and export.':{editSubjects:[],currentReviewSubjects:[],coverStorySourceQuote:'',playableExportQuote:'',packageQuote:'',generateCoverQuote:'',coverQuote:'',sourceBindingQuote:'',sourceUseQuote:'',preDraftReviewQuote:'',contentReviewQuote:'review and export.',exportQuote:'review and export.'},
+        'Create and export a script':{editSubjects:[],currentReviewSubjects:[],coverStorySourceQuote:'',playableExportQuote:'',packageQuote:'',generateCoverQuote:'',coverQuote:'',sourceBindingQuote:'',sourceUseQuote:'',preDraftReviewQuote:'',contentReviewQuote:'',exportQuote:'export a script'},
       };
-      return new Response(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'scope',type:'function',function:{name:'submit_requested_operations',arguments:JSON.stringify(operations[request]??{coverQuote:'',preDraftReviewQuote:'',contentReviewQuote:'',exportQuote:''})}}]}}]}));
+      return new Response(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'scope',type:'function',function:{name:'submit_requested_operations',arguments:JSON.stringify(operations[request]??{editSubjects:[],currentReviewSubjects:[],coverStorySourceQuote:'',playableExportQuote:'',packageQuote:'',generateCoverQuote:'',coverQuote:'',sourceBindingQuote:'',sourceUseQuote:'',preDraftReviewQuote:'',contentReviewQuote:'',exportQuote:''})}}]}}]}));
     }
     return fetchWithProxyMock(url,init);
   },
@@ -150,7 +150,8 @@ describe("guardedPiNonStreaming", () => {
       fetchWithProxyMock.mockImplementation(async(_url:string,init:RequestInit)=>{
         const body=JSON.parse(String(init.body)),worker=body.tools?.[0]?.function?.name;
         let name:string,args:unknown;
-        if(worker==='submit_foundation_outline'){name=worker;args={storyFrame:'One receipt, one unresolved signature.',volumeMap:'Two chapters: arrival and return.'};}
+        if(worker==='identify_requested_chapter_prose'){name=worker;args={authorQuote:'',ranges:[]};}
+        else if(worker==='submit_foundation_outline'){name=worker;args={storyFrame:'One receipt, one unresolved signature.',volumes:[{title:'Crossing',sections:[{firstChapter:1,lastChapter:2,direction:'Arrival and return.'}]}]};}
         else if(worker==='submit_foundation_details'){name=worker;args={bookRules:'Receipts are physical objects.',bookRulesData:{prohibitions:[],enableFullCastTracking:false,allowedDeviations:[]},pendingHooks:[]};}
         else if(worker==='submit_foundation_cast_index'){name=worker;args={roles:[{tier:'major',name:'Mara'}]};}
         else if(worker==='submit_foundation_cast_documents'){name=worker;args={role_1_content:'Mara returns a borrowed receipt.'};}
@@ -180,7 +181,7 @@ describe("guardedPiNonStreaming", () => {
       const calls:string[]=[];
       fetchWithProxyMock.mockImplementation(async(_url:string,init:RequestInit)=>{
         const body=JSON.parse(String(init.body)),name=body.tools[0].function.name;calls.push(name);
-        const args=name==="submit_chapter_draft"?{title:"Return",content:"Mara returns the sealed receipt. The owner checks the seal and accepts it."}:{postSettlement:"Receipt returned.",factOps:{upsert:[],expire:[]},hookOps:{upsert:[],mention:[],resolve:[],defer:[]},newHookCandidates:[],chapterSummary:{title:"Return",characters:"Mara",events:"Receipt returned",stateChanges:"",hookActivity:"",mood:"calm",chapterType:"resolution"}};
+        const args=name==="submit_chapter_draft"?{title:"Return",content:"Mara returns the sealed receipt. The owner checks the seal and accepts it."}:{postSettlement:"Receipt returned.",changeIds:[],title:"Return",characters:"Mara",events:"Receipt returned",stateChanges:"",hookActivity:"",mood:"calm",chapterType:"resolution"};
         return new Response(JSON.stringify({choices:[{finish_reason:"tool_calls",message:{tool_calls:[{id:name,type:"function",function:{name,arguments:JSON.stringify(args)}}]}}]}));
       });
       const chapter=await new WriterAgent({client:boundedClient,model:model.id,projectRoot:root,bookId:"generic"}).writeChapter({book:JSON.parse(original),bookDir:join(root,"works/generic/source"),chapterNumber:1,chapterIntent:"Return the receipt",chapterMemo:{chapter:1,goal:"Return the receipt",body:"The owner accepts the sealed receipt.",threadRefs:[]},contextPackage:{chapter:1,selectedContext:[{source:"story/parent_canon.md",reason:"Original ownership",excerpt:canon,protection:"protected"}]}});
@@ -201,15 +202,14 @@ describe("guardedPiNonStreaming", () => {
         let calls=0;
         fetchWithProxyMock.mockImplementation(async(_url:string,init:RequestInit)=>{
           const body=JSON.parse(String(init.body));calls++;
-          if(calls>(turn===1?3:2))return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'Unexpected extra model response'}}]}));
+          if(calls>(turn===1?4:2))return new Response(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'Unexpected extra model response'}}]}));
           const worker=body.tools.some((t:any)=>t.function.name==='submit_play_turn');
-          const name=worker?'submit_play_turn':'interactive-world__play_step';
-          const edges=turn===1&&calls===2?[{id:"self-hold",fromId:"item_key",type:"holding",toId:"item_key",value:{role:"holding"}}]:[];
-          const args=worker?{action:{actionKind:'wait',intent:'Wait'},mutation:{summary:'Waited',timeAdvance:{elapsed:'one minute',anchor:'21:'+String(40+turn),rationale:'Waiting',synchronized:[]},entities:[],edges,expiredEdges:[],stateSlots:[],evidenceTransitions:[],blocked:false,blockedReason:'',notes:[]},sceneText:'The player waits under the clock.',suggestedActions:[]}:{input:'Take the key and wait'};
+          const name=!worker?'interactive-world__play_step':turn===1&&calls===2?'record_world_edge':'submit_play_turn';
+          const args=name==='record_world_edge'?{id:"self-hold",fromId:"item_key",type:"holding",toId:"item_key",value:{role:"holding"}}:worker?{action:{actionKind:'wait',intent:'Wait'},summary:'Waited',timeAdvance:{elapsed:'one minute',anchor:'21:'+String(40+turn),rationale:'Waiting',synchronized:[]},changeIds:turn===1&&calls===3?[1]:[],blocked:false,blockedReason:'',notes:[],sceneText:'The player waits under the clock.',suggestedActions:[]}:{input:'Take the key and wait'};
           return new Response(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:name+'-'+turn+'-'+calls,type:'function',function:{name,arguments:JSON.stringify(args)}}]}}]}));
         });
         const result=await runAgentSession({projectRoot:root,sessionId:'world-session',bookId:null,workId:'world',profileId:'interactive-world',sessionKind:'play',language:'en',model,apiKey:'fixture',stream:false,pipeline},playerInputs[turn-1]!);
-        expect(result.errorMessage).toBeUndefined();expect(calls).toBe(turn===1?3:2);
+        expect(result.errorMessage).toBeUndefined();expect(calls).toBe(turn===1?4:2);
         expect((await store.loadCurrentState('world','main'))?.turn).toBe(turn);
         expect(result.responseText).toBe((await store.readPresentation('world','main'))?.sceneText);
       }
@@ -232,11 +232,11 @@ describe("guardedPiNonStreaming", () => {
         ? {storyTitle:attempt===1?"Unrequested title":"Borrowed Receipt",planMarkdown:"Return a borrowed receipt.",chapter_1_plan:"Mara arrives.",chapter_2_plan:"The witness takes the receipt."}
         : name==="submit_short_draft_batch"
         ? {storyTitle:"Borrowed Receipt",chapter_1_title:"Arrival",chapter_1_content:words(25),chapter_2_title:"Handover",chapter_2_content:words(45)}
-        : name==="submit_short_opening_hook"?{openingHook:words(10)}
+        : name==="submit_short_opening_hook"?{openingHook:calls.submit_short_revision_plan?Array(allowOpeningRepair?10:30).fill("revised").join(" "):words(10)}
         : name==="submit_short_revision_chapter"?{title:"Handover",content:words(allowRepair?25:45)}
-        : name==="submit_short_revision_plan"?{revisionBrief:"Clarify the independent opening",openingHook:Array(allowOpeningRepair?10:30).fill("revised").join(" ")}
+        : name==="submit_short_revision_plan"?{revisionBrief:"Clarify the independent opening",openingDecision:"edit",openingInstruction:"Clarify the original opening scene."}
         : name==="submit_short_fiction_review"||name==="submit_short_package_review"?{summary:"Reviewed",observations:[]}
-        : name==="submit_short_package"?{title:"Borrowed Receipt",intro:"A receipt is returned.",sellingPoints:["A witnessed handover"],coverPrompt:"A receipt on a desk"}
+        : name==="submit_short_package"?{intro:"A receipt is returned.",sellingPoints:["A witnessed handover"],coverPrompt:"A receipt on a desk"}
         : undefined;
       if(name==='submit_chapter_edit_ranges')return new Response(JSON.stringify({error:{message:'Fixture compression service unavailable'}}),{status:403});
       if(!args)throw Error("Unexpected tool: "+name);
@@ -252,7 +252,7 @@ describe("guardedPiNonStreaming", () => {
       await expect(tool.execute("wrong-target", { ...parameters, storyId: "another-receipt" })).rejects.toMatchObject({ code: "WORK_SCOPE_MISMATCH" });
       expect(calls).toEqual({});
       const interrupted=await tool.execute("create",parameters).catch(actionFailureFacts);
-      expect(interrupted).toMatchObject({code:"WORKER_MODEL_ERROR",resultTool:"submit_chapter_edit_ranges"});
+      expect(interrupted).toMatchObject({code:"WORKER_MODEL_ERROR",requestedModel:model.id,resultTool:"submit_chapter_edit_ranges"});
       const partial=JSON.parse(await readFile(join(root,"works/receipt/source/drafts/v001-partial/draft.json"),"utf8"));
       expect(partial.chapters.map((chapter:{charCount:number})=>chapter.charCount)).toEqual([25,45]);
       await expect(readFile(join(root,"works/receipt/source/final/short-story.json"))).rejects.toMatchObject({code:"ENOENT"});
@@ -275,15 +275,51 @@ describe("guardedPiNonStreaming", () => {
       const revisionRequest={instruction:"Rewrite only the independent opening; preserve both chapters and the outline."};
       await expect(revise.execute("invalid-opening",revisionRequest)).rejects.toMatchObject({code:"SHORT_OPENING_HOOK_CONTRACT"});
       expect(await readFile(join(root,"works/receipt/source/final/short-story.json"),"utf8")).toBe(final);
+      const pending=JSON.parse(await readFile(join(root,'.inkos/short-revisions/receipt.json'),'utf8'));
+      expect(pending.progress.plan.openingInstruction).toBe('Clarify the original opening scene.');
+      const planCalls=calls.submit_short_revision_plan;
       allowOpeningRepair=true;
       const edited=await revise.execute("valid-opening",revisionRequest);
       const after=JSON.parse(await readFile(join(root,"works/receipt/source/final/short-story.json"),"utf8"));
       expect(revisionInputs.at(-1)).toMatchObject({openingHookTarget:{target:10,minimum:7,maximum:13,unit:"words"}});
+      expect(calls.submit_short_revision_plan).toBe(planCalls);
       expect(after.chapters).toEqual(JSON.parse(final).chapters);
       expect(after.openingHook).toBe(Array(10).fill("revised").join(" "));
       expect(actionResultFacts(edited.details).delivery).toMatchObject({status:"checks_passed",measurements:expected});
       expect(calls.submit_short_revision_chapter).toBe(4);
     }finally{await rm(root,{recursive:true,force:true});}
+  });
+  it('reserves the final response for submitting a sourced review with its recorded evidence', async () => {
+    const offered: string[][] = [];
+    let submissions = 0;
+    fetchWithProxyMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const names = body.tools.map((t: {function:{name:string}}) => t.function.name);
+      offered.push(names);
+      const recording = names.includes('record_review_observation');
+      const name = recording ? 'record_review_observation' : 'submit_short_fiction_review';
+      if (!recording) {
+        submissions++;
+        expect(body.tools[0].function.parameters.properties.observationCodes.items).toMatchObject({const:'RECEIPT'});
+      }
+      const args = recording
+        ? {code:'RECEIPT', assessment:'observation', category:'quality', summary:'Mara keeps the signed receipt.',
+            sourceRefs:[{sourceId:'manuscript-chapter-1',startLine:1,endLine:1}]}
+        : {summary:'The receipt remains with Mara.',observationCodes:[submissions===1?'UNREGISTERED':'RECEIPT']};
+      return new Response(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[
+        {id:'review-'+offered.length,type:'function',function:{name,arguments:JSON.stringify(args)}},
+      ]}}]}));
+    });
+    const client = createLLMClient({provider:'openai',service:'custom',configSource:'studio',baseUrl:model.baseUrl,
+      model:model.id,apiKey:'fixture',apiFormat:'chat',stream:false,thinkingBudget:0});
+    const reviewer = new ShortFictionDraftReviewerAgent({projectRoot:'',model:model.id,client});
+    const result = await reviewer.reviewDraft({direction:'Check the receipt.',outlineMarkdown:'Mara signs.',
+      chapterCount:1,charsPerChapter:6,language:'en',draft:{storyTitle:'The receipt',rawContent:'',chapters:[
+        {number:1,title:'Signature',content:'Mara keeps the signed receipt.',charCount:5}]}});
+    expect(offered.at(-1)).toEqual(['submit_short_fiction_review']);
+    expect(submissions).toBe(2);
+    expect(offered).toHaveLength(16);
+    expect(result.observations).toMatchObject([{code:'RECEIPT',sourceRefs:[{sourceId:'manuscript-chapter-1'}]}]);
   });
   it('validates source addresses and retains the submitted judgement and explanation together',async()=>{
     const names:string[]=[];let indexCalls=0;
@@ -346,7 +382,7 @@ describe("guardedPiNonStreaming", () => {
       }else{
         throw new Error('Unexpected additional review call');
       }
-      return new Response(JSON.stringify({usage:{prompt_tokens:10,completion_tokens:5,total_tokens:15},choices:[{finish_reason:'tool_calls',message:{tool_calls:fixtureToolCalls(name,args,name,body.messages)}}]}));
+      return new Response(JSON.stringify({usage:{prompt_tokens:10,prompt_tokens_details:{cached_tokens:6},completion_tokens:5,total_tokens:15},choices:[{finish_reason:'tool_calls',message:{tool_calls:fixtureToolCalls(name,args,name,body.messages)}}]}));
     });
     const client=createLLMClient({provider:'openai',service:'custom',configSource:'studio',baseUrl:model.baseUrl,model:model.id,apiKey:'fixture',apiFormat:'chat',stream:false,temperature:0,thinkingBudget:0});
     const review=await new ContinuityAuditor({client,model:model.id,projectRoot:'/tmp'}).auditChapter('/tmp',chapter,3,undefined,{language:'en',contextPackage:{chapter:3,selectedContext:[{source:'story/current_state.md',reason:'Current ownership',excerpt:canon,protection:'protected'}]}});
@@ -408,7 +444,7 @@ describe("guardedPiNonStreaming", () => {
     const prose=['Mara said, "Keep it locked."\nThe receipt listed a name.','The owner signed: "Received."\nMara handed over the key.'];
     fetchWithProxyMock.mockImplementation(async(_url:string,init:RequestInit)=>{
       const body=JSON.parse(String(init.body));
-      expect(Object.keys(body.tools[0].function.parameters.properties)).toEqual(['storyTitle','openingHook','chapter_1_title','chapter_1_content','chapter_2_title','chapter_2_content']);
+      expect(Object.keys(body.tools[0].function.parameters.properties)).toEqual(['storyTitle','chapter_1_title','chapter_1_content','chapter_2_title','chapter_2_content']);
       return new Response(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'batch',type:'function',function:{name:'submit_short_draft_batch',arguments:JSON.stringify({storyTitle:'Receipt',chapter_1_title:'The name',chapter_1_content:prose[0],chapter_2_title:'Handover',chapter_2_content:prose[1]})}}]}}]}));
     });
     const client=createLLMClient({provider:'openai',service:'custom',configSource:'studio',baseUrl:model.baseUrl,model:model.id,apiKey:'fixture',apiFormat:'chat',stream:false,temperature:0,thinkingBudget:0});
@@ -442,24 +478,35 @@ describe("guardedPiNonStreaming", () => {
   it('assembles indexed character documents while preserving quoted character prose',async()=>{
     const card='An adult clerk says "Wait."\nThe witness keeps the original receipt.';
     const source='Mara is the clerk. She keeps the receipt; the witness has only seen it.';
-    const called:string[]=[];
+    const called:string[]=[], outlineRequests:Array<{max_tokens:number;messages:unknown[]}>=[];
+    const firstVolume={title:'Handover',sections:[{firstChapter:1,lastChapter:2,direction:'Deliver the receipt.'}]};
+    const lastVolume={title:'Return',sections:[{firstChapter:3,lastChapter:3,direction:'Resolve the disputed delivery.'}]};
+    const committed:Array<{storyFrame:string;volumeMap:string}>=[];
     const skillApplications:Array<{skills:unknown[]}>=[];
     fetchWithProxyMock.mockImplementation(async(_url:string,init:RequestInit)=>{
       const body=JSON.parse(String(init.body)),name=body.tools[0].function.name;called.push(name);
+      if(name==='submit_foundation_outline'){
+        outlineRequests.push(body);
+        if(outlineRequests.length===1) return new Response(JSON.stringify({choices:[{finish_reason:'length',message:{content:'Provisional notes.',reasoning_content:'Unfinished.'}}]}),{status:200});
+      }
       if(name==='submit_foundation_cast_index')expect(JSON.parse(body.messages.find((m:{role:string})=>m.role==='user').content))
-        .toEqual({storyFrame:'Evidence conflict',volumeMap:'One resolved chapter',bookRules:'Keep the receipt'});
+        .toEqual({storyFrame:'Evidence conflict',volumeMap:'## Volume 1 · Handover\n\n### Chapters 1–2\n\nDeliver the receipt.\n\n## Volume 2 · Return\n\n### Chapter 3\n\nResolve the disputed delivery.',bookRules:'Keep the receipt'});
       if(name==='submit_foundation_cast_documents')expect(body.messages.filter((m:{role:string})=>m.role==='system').some((m:{content:string})=>m.content.includes(source))).toBe(true);
-      const args=name==='submit_foundation_outline'?{storyFrame:'Evidence conflict',volumeMap:'One resolved chapter'}:
+      const args=name==='submit_foundation_outline'?{storyFrame:'Evidence conflict',volumes:outlineRequests.length===2?[firstVolume]:[firstVolume,lastVolume]}:
         name==='submit_foundation_details'?{bookRules:'Keep the receipt',bookRulesData:{prohibitions:[],enableFullCastTracking:false,allowedDeviations:[]},pendingHooks:[]}:
         name==='submit_foundation_cast_index'?{roles:[{tier:'major',name:'Mara'},{tier:'minor',name:'Witness'}]}:
         {role_1_content:card,role_2_content:'Knows who signed the receipt.'};
       return new Response(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:fixtureToolCalls(name,args,name,body.messages)}}]}));
     });
-    const client=createLLMClient({provider:'openai',service:'custom',configSource:'studio',baseUrl:model.baseUrl,model:model.id,apiKey:'fixture',apiFormat:'chat',stream:false,temperature:0,thinkingBudget:0});
+    const transport=createLLMClient({provider:'openai',service:'custom',configSource:'studio',baseUrl:model.baseUrl,model:model.id,apiKey:'fixture',apiFormat:'chat',stream:false,temperature:0,thinkingBudget:0});
+    const client={...transport,_piModel:{...transport._piModel!,maxTokens:16384}};
     const result=await withExecutionEvidence((type,payload)=>{if(type==='skills-applied')skillApplications.push(payload as {skills:unknown[]});},
-      ()=>new ArchitectAgent({client,model:model.id,projectRoot:'/tmp'}).generateFoundation({id:'fixture',title:'Receipt',genre:'other',platform:'other',language:'en',status:'outlining',targetChapters:1,chapterWordCount:300,createdAt:'2026-01-01',updatedAt:'2026-01-01'},source),
+      ()=>new ArchitectAgent({client,model:model.id,projectRoot:'/tmp'}).generateFoundation({id:'fixture',title:'Receipt',genre:'other',platform:'other',language:'en',status:'outlining',targetChapters:3,chapterWordCount:300,createdAt:'2026-01-01',updatedAt:'2026-01-01'},source,undefined,{onOutline:outline=>{committed.push(outline);}}),
       createBuiltInWorkProfileRegistry('/tmp').require('longform-novel'),undefined,'Create Receipt, write the opening chapter, review and export it.');
-    expect(called).toEqual(['submit_foundation_outline','submit_foundation_details','submit_foundation_cast_index','submit_foundation_cast_documents']);
+    expect(outlineRequests.slice(0,2).map(row=>row.max_tokens)).toEqual([8192,16384]);
+    expect(outlineRequests[0]!.messages).toEqual(outlineRequests[1]!.messages);
+    expect(committed).toEqual([{storyFrame:'Evidence conflict',volumeMap:'## Volume 1 · Handover\n\n### Chapters 1–2\n\nDeliver the receipt.\n\n## Volume 2 · Return\n\n### Chapter 3\n\nResolve the disputed delivery.'}]);
+    expect(called).toEqual(['submit_foundation_outline','submit_foundation_outline','submit_foundation_outline','submit_foundation_details','submit_foundation_cast_index','submit_foundation_cast_documents']);
     expect(skillApplications.map(event=>event.skills.length>0)).toEqual([true,true,false,true]);
     expect(result.roles).toEqual([{tier:'major',name:'Mara',content:card},{tier:'minor',name:'Witness',content:'Knows who signed the receipt.'}]);
   });
@@ -558,9 +605,9 @@ describe("guardedPiNonStreaming", () => {
         ? names.length===1
           ? {revisionBrief:"Move the receipt scene.",outlineMarkdown:"Updated outline",chapter_2_sourceNumber:3}
           : {revisionBrief:"Move original scenes three and four to final slots two and three, then close the handover.",
-            outlineMarkdown:"Updated outline",chapter_2_sourceNumber:3,chapter_3_sourceNumber:4,
+            outlineMarkdown:"Updated outline",chapter_1_decision:"keep",chapter_2_sourceNumber:3,chapter_3_sourceNumber:4,
             chapter_4_sourceNumber:0,
-            chapter_4_instruction:'Have Mara ask "Who signed?" and receive the receipt.'}
+            chapter_4_decision:'edit',chapter_4_instruction:'Have Mara ask "Who signed?" and receive the receipt.'}
         : {title:"Chapter 4",content:revised};
       return new Response(JSON.stringify({choices:[{finish_reason:"tool_calls",message:{tool_calls:[{id:name,type:"function",function:{name,arguments:JSON.stringify(args)}}]}}]}));
     });
@@ -588,7 +635,7 @@ describe("guardedPiNonStreaming", () => {
       requests.push({name,input});
       const args=name==="submit_short_revision_plan"
         ? {revisionBrief:"The porter holds the parcel between chapters one and three.",outlineMarkdown:"The parcel stays with the porter until its return.",
-          chapter_1_instruction:"Establish the handover.",chapter_3_instruction:"Complete the return from the same holder."}
+          chapter_1_decision:'edit',chapter_1_instruction:"Establish the handover.",chapter_3_decision:requests.length===1?'keep':'edit',chapter_3_instruction:"Complete the return from the same holder."}
         : {title:`Chapter ${input.chapterNumber}`,content:replacement.get(input.chapterNumber)};
       return new Response(JSON.stringify({choices:[{finish_reason:"tool_calls",message:{tool_calls:[{id:name,type:"function",function:{name,arguments:JSON.stringify(args)}}]}}]}));
     });
@@ -597,11 +644,11 @@ describe("guardedPiNonStreaming", () => {
       direction:"Make the handover consistent in chapters one and three.",chapterCount:3,chapterNumbers:[1,3],
       charsPerChapter:20,minChapterLength:1,language:"en",draft,outlineMarkdown:"Original outline",review:"The holder changes between scenes.",
     });
-    expect(requests.map(request=>request.name)).toEqual(["submit_short_revision_plan","submit_short_revision_chapter","submit_short_revision_chapter"]);
+    expect(requests.map(request=>request.name)).toEqual(["submit_short_revision_plan","submit_short_revision_plan","submit_short_revision_chapter","submit_short_revision_chapter"]);
     expect(requests[0]!.input.allowedChapterNumbers).toEqual([1,3]);
     expect(requests[0]!.input.originalManuscript).toEqual(draft.chapters);
-    expect(requests[1]!.input.otherChapters.map((chapter:{number:number})=>chapter.number)).toEqual([2,3]);
-    expect(requests[2]!.input.otherChapters.find((chapter:{number:number})=>chapter.number===1).content).toBe(replacement.get(1));
+    expect(requests[2]!.input.otherChapters.map((chapter:{number:number})=>chapter.number)).toEqual([2,3]);
+    expect(requests[3]!.input.otherChapters.find((chapter:{number:number})=>chapter.number===1).content).toBe(replacement.get(1));
     expect(result.draft.chapters[1]).toEqual(draft.chapters[1]);
     expect(result.draft.openingHook).toBe(draft.openingHook);
     expect(result.outlineMarkdown).toBe("The parcel stays with the porter until its return.");
@@ -739,6 +786,31 @@ describe("guardedPiNonStreaming", () => {
     expect(fetchWithProxyMock).toHaveBeenCalledTimes(calls);
   });
 
+  it.each([true,false])("recovers a coordinator action under its configured ceiling and records terminal truncation (%s)", async(recover)=>{
+    const root=await mkdtemp(join(tmpdir(),"inkos-coordinator-budget-")),sessionId="coordinator-budget-"+recover;
+    const requests:Array<{max_tokens:number; messages:unknown[]}>=[];
+    fetchWithProxyMock.mockImplementation(async(_url:string,init:RequestInit)=>{
+      const body=JSON.parse(String(init.body));requests.push(body);
+      if(recover && requests.length===2)return finishResponse('answered','Ready.');
+      return new Response(JSON.stringify({choices:[{finish_reason:"length",message:{content:" ",reasoning_content:"Unfinished."}}],
+        usage:{completion_tokens:body.max_tokens}}),{status:200});
+    });
+    try{
+      const result=await runAgentSession({projectRoot:root,sessionId,bookId:null,workId:null,profileId:"workspace-default",sessionKind:"chat",
+        language:"en",model:{...model,maxTokens:12000},apiKey:"fixture",stream:false,pipeline:{} as never},"Explain a chapter outline in one word.");
+      expect(requests.map(r=>r.max_tokens)).toEqual([8192,12000]);
+      expect(requests[1]!.messages).toEqual(requests[0]!.messages);
+      const saved=await readTranscriptEvents(root,sessionId);
+      if(recover){
+        expect(result.completion?.status).toBe("answered");
+        expect(saved.filter(e=>e.type==="request_committed")).toHaveLength(1);
+      }else{
+        expect(result.errorCode).toBe("MODEL_OUTPUT_LIMIT");
+        expect(saved.filter(e=>e.type==="request_failed")).toMatchObject([{errorCode:"MODEL_OUTPUT_LIMIT"}]);
+      }
+    }finally{evictAgentCache(sessionId);await rm(root,{recursive:true,force:true});}
+  });
+
   it("preserves output-limit termination and never executes truncated tool arguments", async () => {
     fetchWithProxyMock.mockImplementation(async () => new Response(JSON.stringify({
       choices: [{ finish_reason: "length", message: { tool_calls: [{
@@ -756,6 +828,25 @@ describe("guardedPiNonStreaming", () => {
     expect(fetchWithProxyMock).toHaveBeenCalledTimes(2);
   });
 
+
+  it("never retries a truncated action and does not exceed the available context for coordination",async()=>{
+    const tools=[{name:"commit_edit",description:"Commit a scoped edit.",parameters:Type.Object({value:Type.String()})}];
+    const context:Context={messages:[{role:"user",content:"Edit the selection.",timestamp:1}],tools};
+    const clipped=()=>new Response(JSON.stringify({choices:[{finish_reason:"length",message:{content:"",
+      tool_calls:[{type:"function",id:"cut",function:{name:"commit_edit",arguments:'{"value":'}}]}}]}),{status:200});
+    fetchWithProxyMock.mockResolvedValueOnce(clipped());
+    const partial=await guardedPiNonStreaming({...model,maxTokens:20000},context,{apiKey:"fixture",maxTokens:8192,toolChoice:"required",recoverCoordinatorLimit:true}).result();
+    expect(partial).toMatchObject({stopReason:"error",errorCode:"MODEL_OUTPUT_LIMIT"});
+    expect(partial.content.some(p=>p.type==="toolCall")).toBe(false);
+    expect(fetchWithProxyMock).toHaveBeenCalledTimes(1);
+    const {estimatePiContextTokens}=await import("../llm/provider.js");
+    const exhausted=()=>new Response(JSON.stringify({choices:[{finish_reason:"length",message:{content:"",reasoning_content:"Incomplete."}}]}),{status:200});
+    fetchWithProxyMock.mockResolvedValueOnce(exhausted());
+    const capped=await guardedPiNonStreaming({...model,maxTokens:20000,contextWindow:estimatePiContextTokens(context)+8192},context,
+      {apiKey:"fixture",maxTokens:8192,toolChoice:"required",recoverCoordinatorLimit:true}).result();
+    expect(capped).toMatchObject({stopReason:"error",errorCode:"MODEL_OUTPUT_LIMIT"});
+    expect(fetchWithProxyMock).toHaveBeenCalledTimes(2);
+  });
   it("requires a complete ordered chapter plan before accepting an outline", async () => {
     const chapterOne='The courier asks "Whose receipt?" and keeps the original.';
     const chapterTwo='The witness signs the handover.';

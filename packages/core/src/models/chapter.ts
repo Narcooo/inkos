@@ -9,6 +9,10 @@ export const ChapterMetaSchema = z.object({
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
   observations: z.array(ObservationSchema),
+  pendingStateProjection: z.object({
+    status: z.literal("degraded"), lastAppliedChapter: z.number().int().min(0),
+    missingStages: z.array(z.literal("state-projection")).length(1), code: z.string().min(1),
+  }).strict().optional(),
   provenance: z.enum(["generated", "imported", "edited"]),
   lengthTelemetry: LengthTelemetrySchema.optional(),
   lengthSpec: LengthSpecSchema.optional(),

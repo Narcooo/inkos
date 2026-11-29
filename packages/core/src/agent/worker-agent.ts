@@ -5,6 +5,7 @@ import {
   type Api,
   type AssistantMessage,
   type Context,
+  type ImageContent,
   type Message,
   type Model,
   type Provider,
@@ -14,6 +15,8 @@ import type { Static, TSchema } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import {
   chatCompletion,
+  withLLMModel,
+  piPromptTokens,
   createStreamMonitor,
   type LLMClient,
   type LLMMessage,
@@ -27,6 +30,8 @@ import {decodeStructuredFields} from './structured-arguments.js';
 import { preserveToolArgumentTypes, toolArgumentIssues } from "./tool-arguments.js";
 
 export interface WorkerAgentOptions {
+  readonly requireToolAfterTruncation?:boolean;
+  readonly recoverOutputLimit?:boolean;
   readonly temperature?: number;
   readonly maxTokens?: number;
   readonly webSearch?: boolean;
@@ -43,6 +48,9 @@ export interface WorkerResultTool<TParameters extends TSchema> {
   readonly parameters: TParameters;
   readonly validate?: (parameters: Static<TParameters>) => Static<TParameters> | Promise<Static<TParameters>>;
   readonly supportingTools?: ReadonlyArray<AgentTool>;
+  /** Inputs that must be recorded by a supporting tool before a valid final submission. */
+  readonly pendingInputs?: () => { toolName: string; keys: readonly string[] };
+  readonly finalParameters?: () => TSchema;
   readonly maxTurns?: number;
 }
 
@@ -51,7 +59,7 @@ const EMPTY_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 function workerModel(client: LLMClient, modelId: string, maxTokens?: number): Model<Api> {
   const base = client._piModel;
   if (base) {
-    return base.id === modelId ? base : { ...base, id: modelId, name: modelId };
+    return base;
   }
 
   // Test doubles and embedders may provide only the public LLMClient surface.
@@ -251,6 +259,7 @@ export async function runWorkerAgent(
   options: WorkerAgentOptions = {},
 ): Promise<LLMResponse> {
   options.signal?.throwIfAborted();
+  client = withLLMModel(client, modelId);
   const model = workerModel(client, modelId, options.maxTokens);
   const systemPrompt = messages
     .filter((message) => message.role === "system")
@@ -296,7 +305,7 @@ export async function runWorkerAgent(
         .map((part) => part.text)
         .join(""),
       usage: {
-        promptTokens: final.usage.input,
+        promptTokens: piPromptTokens(final.usage),
         completionTokens: final.usage.output,
         totalTokens: final.usage.totalTokens,
       },
@@ -316,12 +325,13 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
   modelId: string,
   messages: ReadonlyArray<LLMMessage>,
   resultTool: WorkerResultTool<TParameters>,
-  options: WorkerAgentOptions = {},
+  options: WorkerAgentOptions & { readonly inputImages?: readonly ImageContent[] } = {},
 ): Promise<Static<TParameters>> {
   options.signal?.throwIfAborted();
   if (!client._piModel) {
     throw new Error("Structured worker tools require a resolved Pi model");
   }
+  client = withLLMModel(client, modelId);
   const model = workerModel(client, modelId, options.maxTokens);
   const systemPrompt = [
     ...messages.filter((message) => message.role === "system").map((message) => message.content),
@@ -332,6 +342,14 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
     throw new Error("Structured Worker Agent requires at least one non-system message");
   }
 
+  if (options.inputImages?.length) {
+    const last = promptMessages.at(-1)!;
+    if (last.role !== 'user' || typeof last.content !== 'string') {
+      throw Object.assign(new Error('Image inputs require a final user message.'), {code:'WORKER_IMAGE_INPUT_INVALID'});
+    }
+    promptMessages[promptMessages.length-1] = {...last, content:[{type:'text',text:last.content}, ...options.inputImages]};
+  }
+
   let submitted: Static<TParameters> | undefined;
   let modelTurns = 0;
   let lastSupportingTurn = -1;
@@ -339,7 +357,8 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
   let lastValidationError: (Error & {code?:string;issues?:ReturnType<typeof toolArgumentIssues>}) | undefined;
   const maxResultTurns = resultTool.maxTurns ?? 3;
   const temperature = options.temperature ?? client.defaults.temperature;
-  const { validate, supportingTools = [], maxTurns: _maxTurns, ...toolDefinition } = resultTool;
+  const { validate, supportingTools = [], pendingInputs, finalParameters, maxTurns: _maxTurns, ...toolDefinition } = resultTool;
+  let finalTurn = false;
   const prepareArguments = (schema: TSchema, toolName: string, params: unknown) => {
       const decodedPaths:string[]=[];
       params=decodeStructuredFields(schema,params,decodedPaths);
@@ -386,6 +405,10 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
       prepareArguments: (params: unknown) => prepareArguments(supporting.parameters, supporting.name, params),
       execute: async (...args: Parameters<AgentTool['execute']>) => {
         if (submitted !== undefined) throw Object.assign(new Error('The final result is already recorded; later tool calls cannot change it.'),{code:'WORKER_RESULT_ALREADY_FINALIZED'});
+        if (finalTurn) {
+          lastValidationError = Object.assign(new Error(`The last response must submit ${resultTool.name}.`), {code:'WORKER_FINAL_SUBMISSION_REQUIRED'});
+          throw lastValidationError;
+        }
         const result=await supporting.execute(...args);
         lastSupportingTurn=modelTurns;
         return result;
@@ -400,10 +423,18 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
         return localStopStream(streamModel);
       }
       modelTurns++;
+      const pending = pendingInputs?.();
+      const remaining = maxResultTurns - modelTurns;
+      // Reserve one response per missing input, a final selection and its correction.
+      const collect = modelTurns > 1 && remaining > 0 && pending && pending.keys.length > 0 && remaining <= pending.keys.length + 1;
+      finalTurn = remaining === 0 || (!collect && finalParameters !== undefined && modelTurns > 1 && remaining === 1);
       const boundedContext=supportingTools.length?{
         ...context,
+        ...(finalTurn ? {tools:[{...toolDefinition, parameters:finalParameters ? finalParameters() : toolDefinition.parameters}]}
+          : collect ? {tools:supportingTools.filter(tool=>tool.name===pending.toolName)} : {}),
         systemPrompt:[context.systemPrompt,
           'Complete the task within the response budget below. Batch independent supporting calls and leave a later response to read their results and submit the final tool. Do not claim incomplete work is complete.',
+          ...(collect ? [JSON.stringify({requiredInputs:pending, instruction:'Record the missing inputs using the supplied evidence. You may submit independent calls together. Do not invent evidence.'})] : []),
           JSON.stringify({workerBudget:{response:modelTurns,maxResponses:maxResultTurns,remainingResponses:maxResultTurns-modelTurns,finalTool:resultTool.name}}),
         ].join('\n\n'),
       }:context;
@@ -415,6 +446,8 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
           // The host requires a typed result; transport uses default tool
           // selection and gives bounded feedback when that result is missing.
           toolChoice: "required" as const,
+          requireToolAfterTruncation:options.requireToolAfterTruncation,
+          recoverOutputLimit:options.recoverOutputLimit,
           onPayload: (payload: unknown) => payload && typeof payload === "object" ? { ...client.defaults.extra, ...payload } : payload,
         };
       return client.stream === false
@@ -438,8 +471,8 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
   try {
     await agent.prompt(promptMessages);
     options.signal?.throwIfAborted();
-    if (resultAttemptsExhausted) throw Object.assign(new Error(lastValidationError?.message??'Structured result remained invalid after bounded correction attempts'), {
-      code:lastValidationError?.code??'WORKER_RESULT_INVALID',resultTool:resultTool.name,attempts:modelTurns,
+    if (resultAttemptsExhausted) throw Object.assign(new Error(lastValidationError?.message??'The worker used its response budget without submitting the final result.'), {
+      code:lastValidationError?.code??'WORKER_RESULT_MISSING',resultTool:resultTool.name,attempts:modelTurns,
       ...(lastValidationError?.issues ? {issues:lastValidationError.issues} : {}),
       lastToolError:[...agent.state.messages].reverse().find(message=>message.role==='toolResult'&&message.isError),
     });
@@ -452,7 +485,7 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
     if (!submitted && initialResult?.role === "assistant" && initialResult.stopReason === "error") {
       throw Object.assign(new Error(initialResult.errorMessage ?? "Worker model request failed"), {
         code: (initialResult as AssistantMessage & { errorCode?: string }).errorCode ?? "WORKER_MODEL_ERROR",
-        resultTool: resultTool.name, stopReason: initialResult.stopReason, attempts: modelTurns,
+        resultTool: resultTool.name, requestedModel: model.id, stopReason: initialResult.stopReason, attempts: modelTurns,
       });
     }
     if (!submitted) {
@@ -465,16 +498,17 @@ export async function runWorkerAgentTool<TParameters extends TSchema>(
       );
       throw Object.assign(new Error(last?.errorMessage || `Worker Agent completed without calling ${resultTool.name}`), {
         code: (last as (AssistantMessage & { errorCode?: string }) | undefined)?.errorCode
-          ?? (resultAttemptsExhausted ? "WORKER_RESULT_INVALID" : last?.stopReason === "length" ? "MODEL_OUTPUT_LIMIT" : "WORKER_RESULT_MISSING"),
+          ?? lastValidationError?.code ?? (last?.stopReason === "length" ? "MODEL_OUTPUT_LIMIT" : "WORKER_RESULT_MISSING"),
         attempts: modelTurns,
         resultTool: resultTool.name,
         stopReason: last?.stopReason,
+        requestedModel: model.id,
         lastToolError: [...agent.state.messages].reverse().find((message)=>message.role==="toolResult"&&message.isError),
         lastAssistantText: last?.content.filter((part)=>part.type==="text").map((part)=>part.text).join(""),
       });
     }
     const usage = agent.state.messages.reduce((total,message) => message.role === "assistant" ? {
-      promptTokens: total.promptTokens + message.usage.input,
+      promptTokens: total.promptTokens + piPromptTokens(message.usage),
       completionTokens: total.completionTokens + message.usage.output,
       totalTokens: total.totalTokens + message.usage.totalTokens,
     } : total, {promptTokens:0,completionTokens:0,totalTokens:0});

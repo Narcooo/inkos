@@ -69,29 +69,36 @@ export function createInitialWorkManifestWrite(input: {
 export async function syncWorkSourceArtifacts(input: {
   readonly projectRoot: string;
   readonly workId: string;
-  readonly accept: boolean;
   readonly acceptPaths?: ReadonlyArray<string>;
   readonly episodeId?: string;
   readonly updatedAt?: string;
-  readonly writes?: ReadonlyArray<AtomicFileWrite>;
   readonly title?: string;
   readonly lineage?: WorkManifest["lineage"];
   readonly status?: WorkManifest["status"];
-}): Promise<WorkManifest> {
+} & (
+  | {readonly accept: boolean; readonly writes?: ReadonlyArray<AtomicFileWrite>; readonly deletes?: never; readonly candidateSnapshots?: never}
+  | {readonly accept: true; readonly writes: ReadonlyArray<AtomicFileWrite>; readonly deletes: ReadonlyArray<string>; readonly candidateSnapshots?: never}
+  | {readonly accept: false; readonly candidateSnapshots: ReadonlyArray<AtomicFileWrite>; readonly writes?: never; readonly deletes?: never}
+)): Promise<WorkManifest> {
   const manifest = await loadWorkManifest(input.projectRoot, input.workId);
   const root = workDirectory(input.projectRoot, input.workId);
   const sourceRoot = join(root, "source");
   const pending = new Map<string, AtomicFileWrite>();
-  for (const write of input.writes ?? []) {
-    const path = toPosixPath(relative(join("works", input.workId, "source"), write.relativePath));
-    if (path.startsWith("../") || path === ".." || path.startsWith("/")) throw new Error("Artifact write must remain inside Work source");
-    pending.set(path, write);
+  function sourcePath(projectPath: string) {
+    const path = toPosixPath(relative(join("works", input.workId, "source"), projectPath));
+    if (!path || path.startsWith("../") || path === ".." || path.startsWith("/")) throw Object.assign(
+      new Error("The artifact must remain inside the Work source directory."), {code: "ARTIFACT_PATH_OUTSIDE_WORK"});
+    return path;
   }
-  // An explicit write set owns its own revisions, not every candidate in the Work.
-  const acceptPaths = (input.acceptPaths ?? (input.writes
-    ? [...pending.keys()].map(path => toPosixPath(join("source", path)))
-    : undefined))?.map(toPosixPath);
-  const files = [...new Set([...(await listFiles(sourceRoot)), ...pending.keys()])].sort();
+  // Candidate snapshots register the proposed bytes while readers keep the accepted working file.
+  for (const write of input.candidateSnapshots ?? input.writes ?? []) pending.set(sourcePath(write.relativePath), write);
+  const removed = new Set(input.deletes?.map(sourcePath));
+  // An explicit write set owns its own revisions, including any superseded files it removes.
+  const acceptPaths = input.acceptPaths || input.writes
+    ? new Set([...(input.acceptPaths?.map(toPosixPath) ?? [...pending.keys()].map(path => toPosixPath(join("source", path)))),
+        ...[...removed].map(path => toPosixPath(join("source", path)))])
+    : undefined;
+  const files = [...new Set([...(await listFiles(sourceRoot)).filter(path => !removed.has(path)), ...pending.keys()])].sort();
   const presentWorkPaths = new Set(files.map((file) => toPosixPath(join("source", file))));
   const updatedAt = input.updatedAt ?? new Date().toISOString();
   const artifacts = [...manifest.artifacts];
@@ -99,7 +106,7 @@ export async function syncWorkSourceArtifacts(input: {
 
   for (const file of files) {
     const workPath = toPosixPath(join("source", file));
-    const accept = input.accept && (!acceptPaths || acceptPaths.includes(workPath));
+    const accept = input.accept && (!acceptPaths || acceptPaths.has(workPath));
     const update = pending.get(toPosixPath(file));
     const bytes = update ? Buffer.from(update.content) : await readArtifactBytes(join(sourceRoot, file));
     const checksum = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
@@ -200,7 +207,7 @@ export async function syncWorkSourceArtifacts(input: {
   for (let index = 0; index < artifacts.length; index += 1) {
     const artifact = artifacts[index]!;
     const current = artifact.revisions.find((revision) => revision.id === artifact.currentRevisionId);
-    if (!input.accept || !current?.path.startsWith("source/") || (acceptPaths && !acceptPaths.includes(current.path)) || presentWorkPaths.has(current.path)) continue;
+    if (!input.accept || !current?.path.startsWith("source/") || (acceptPaths && !acceptPaths.has(current.path)) || presentWorkPaths.has(current.path)) continue;
     artifacts[index] = ArtifactManifestSchema.parse({
       ...artifact,
       currentRevisionId: null,
@@ -223,6 +230,7 @@ export async function syncWorkSourceArtifacts(input: {
   });
   await commitAtomicFileSet({
     rootDir: input.projectRoot,
+    deletes: input.deletes,
     writes: [
       ...(input.writes ?? []),
       ...snapshotWrites,
@@ -240,13 +248,15 @@ export async function syncWorkSourceArtifacts(input: {
 }
 
 /** A baseline for operations that still write source files before registering them. */
-export async function captureWorkSourceState(projectRoot: string, workId: string): Promise<ReadonlyMap<string, string>> {
+export async function captureWorkSourceState(projectRoot: string, workId: string, include?: (path: string) => boolean): Promise<ReadonlyMap<string, string>> {
   const root = join(workDirectory(projectRoot, workId), "source");
   try { await lstat(root); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map(); throw error; }
   const files = await listFiles(root);
   const state = new Map<string, string>();
   for (const file of files) {
+    const relativePath = toPosixPath(join("source", file));
+    if (include && !include(relativePath)) continue;
     const path = join(root, file);
     const hash = createHash("sha256").update(await readFile(path));
     if ([".db", ".sqlite"].includes(extname(path))) {
@@ -255,7 +265,7 @@ export async function captureWorkSourceState(projectRoot: string, workId: string
       try { hash.update(await readFile(`${path}-wal`)); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
-    state.set(toPosixPath(join("source", file)), hash.digest("hex"));
+    state.set(relativePath, hash.digest("hex"));
   }
   return state;
 }

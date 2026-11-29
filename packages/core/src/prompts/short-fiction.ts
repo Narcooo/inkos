@@ -70,7 +70,6 @@ export function buildShortFictionWriterUserPrompt(input: ShortFictionDraftPrompt
       ? `Write only chapters ${chapters.join(", ")} of ${input.chapterCount}; about ${input.charsPerChapter} words each.`
       : `只写第 ${chapters.join("、")} 章；全篇 ${input.chapterCount} 章，每章约 ${input.charsPerChapter} 字。`,
     ...(input.title?[language==="en"?`Confirmed title: ${input.title}. Preserve it exactly.`:`已确定书名：${input.title}。书名保持原样。`]:[]),
-    ...(input.openingHookChars&&chapters.includes(1)?[language==="en"?`Also submit an independent opening scene of about ${input.openingHookChars} words before chapter one. Keep the complete first chapter separate.`:`另交约 ${input.openingHookChars} 字的正文前独立开篇场面，放在 openingHook 字段；第一章仍须完整，不能用开篇钩子代替。`]:[]),
     ...(input.maxChapterLength !== undefined ? [language === "en" ? `Maximum per chapter: ${input.maxChapterLength} words.` : `每章正文最多 ${input.maxChapterLength} 个非空白字符（含标点）。`] : []),
     ...(input.minChapterLength !== undefined ? [language === "en" ? `Minimum per chapter: ${input.minChapterLength} words.` : `每章正文至少 ${input.minChapterLength} 个非空白字符（含标点）。`] : []),
     "",
@@ -91,11 +90,12 @@ export function buildShortFictionDraftReviewSystemPrompt(language: ShortFictionL
 export function buildShortFictionDraftReviewUserPrompt(input: ShortFictionDraftReviewPromptInput, language: ShortFictionLanguage = "zh"): string {
   return [
     language === "en" ? "## Direction" : "## 创作方向", input.direction,
-    "", language === "en" ? "## Source: outline (plan, not manuscript)" : "## Source: outline（大纲）", input.outlineMarkdown,
     ...(input.reference?.text?.trim() ? ["", "## Source: reference-material", JSON.stringify(input.reference.source ?? {}),
       language === 'en' ? 'These are the bound original samples and their deconstructions. Compare craft against their actual passages; sample facts are not facts of the new story. Cite this source for claims about the samples. Missing evidence remains unavailable.' : '以下为作品绑定的原始样本及拆稿。对照实际段落判断写法；样本事实不是新故事事实。关于样本的判断须引用此来源，缺少的依据如实留白。',input.reference.text] : []),
-    "", language === "en" ? "## Review scope" : "## 审查范围", input.reviewScope ?? "whole-story",
-    ...(input.revisionRequest ? ["", language === "en" ? "## Latest revision request" : "## 最近修改请求", input.revisionRequest] : []),
+    "", language === "en" ? "## Review focus" : "## 审查重点", input.reviewScope ?? "whole-story",
+    ...(input.revisionRequest ? ["", language === "en" ? "## Author’s manuscript revision request" : "## 作者对本次正文修订的原始要求", input.revisionRequest,
+      language === "en" ? "Use the review focus to find relevant scenes. Treat a particular solution as required only when the author specifies it; judge other choices by the outcome the author requested."
+        : "按审查重点定位场面。只有作者明确指定的做法才是交付条件，其他写法按是否实现作者要求的效果判断。"] : []),
     "", language === "en" ? "## Requested manuscript constraints" : "## 成稿约束",
     JSON.stringify({chapterCount:input.chapterCount,targetChapterLength:input.charsPerChapter,minChapterLength:input.minChapterLength,
       maxChapterLength:input.maxChapterLength,openingHookTarget:input.openingHookChars,title:input.title,unit:input.measurements?.unit}),

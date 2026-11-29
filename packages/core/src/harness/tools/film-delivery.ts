@@ -1,10 +1,11 @@
+import {exportOutput} from '../../utils/export-output.js';
 import { Type } from "@sinclair/typebox";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { loadStoryGraph } from "../../interactive-film/graph-store.js";
 import { validateStoryGraph } from "../../interactive-film/validation.js";
-import { enumerateRuntimePaths, exploreRuntimeStates } from "../../interactive-film/paths.js";
+import { enumerateRuntimePaths, exploreRuntimeStates, observeSharedChoiceOutcomes } from "../../interactive-film/paths.js";
 import { visibleDialogue } from "../../interactive-film/evaluator.js";
 import { buildPlayableHtml } from "../../interactive-film/export-html.js";
 import { exportInk } from "../../interactive-film/export-ink.js";
@@ -31,7 +32,7 @@ export function inspectFilmGraph(graph: StoryGraph, requirements?: FilmRequireme
     return[{nodeId:node.id,dialogueIndex,condition:line.condition,witnesses}];
   }))};
   return {delivery:checkFilmRequirements(graph,requirements),nodeCount:graph.nodes.length,
-    dialogueVisibility,
+    dialogueVisibility, sharedChoiceOutcomes: observeSharedChoiceOutcomes(graph, runtime),
     endingNodeCount:graph.nodes.filter(node=>node.type==='ending').length,registeredEndingCount:graph.endings.length,
     report,pathsTruncated:enumeration.truncated,longestObservedSimpleRoute:simple?{...simple,choices:simple.length-1}:null,
     nodes:graph.nodes.map(node=>({id:node.id,type:node.type,choiceCount:node.choices.length,hasScene:!!node.sceneDesc.trim()}))};
@@ -60,7 +61,7 @@ async function requireGraph(root:string,workId:string) {
 }
 export function createInspectFilmTool(root:string,workId:string):AgentTool<typeof Inspect> {
   return {name:'inspect_story_graph',label:'Inspect story graph',parameters:Inspect,
-    description:'Read actual node and ending counts, structural validation and bounded runtime path witnesses. Optional image hints do not authorize image generation.',
+    description:'Read actual node and ending counts, structural validation, bounded runtime paths, and choices that reach the same node and state. Optional image hints do not authorize image generation.',
     execute:async()=>{
       const graph=await requireGraph(root,workId);
       const result={kind:'story_graph_inspected',workId,...inspectFilmGraph(graph,await readFilmRequirements(root,workId))};
@@ -88,6 +89,6 @@ export function createExportFilmTool(root:string,workId:string):AgentTool<typeof
       const observations=missing.map(ref=>({code:'EXPORT_ASSET_UNAVAILABLE',category:'execution' as const,assessment:'unavailable' as const,summary:'A referenced image could not be embedded',evidence:[ref]}));
       const delivery=checkFilmRequirements(graph,await readFilmRequirements(root,workId));
       const deliveryObservations=delivery.issues.map(issue=>({code:issue.code,category:'quality' as const,assessment:delivery.status==='unverified'?'unavailable' as const:'issue' as const,summary:JSON.stringify(issue),evidence:[`works/${workId}/source/delivery-requirements.json`]}));
-      return {content:[{type:'text',text:`Exported ${path}. Local preview: ${previewUrl}. Delivery checks: ${delivery.status}`}],details:{kind:'film_exported',workId,path,format,previewUrl,delivery,exportSourcePaths:['source/story-graph.json'],observations:[...observations,...deliveryObservations]}};
+      return {content:[{type:'text',text:`Exported ${path}. Local preview: ${previewUrl}. Delivery checks: ${delivery.status}`}],details:{kind:'film_exported',workId,path,format,previewUrl,delivery,exportOutput:exportOutput(path,content),exportSourcePaths:['source/story-graph.json'],observations:[...observations,...deliveryObservations]}};
     }};
 }

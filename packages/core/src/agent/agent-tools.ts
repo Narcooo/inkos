@@ -1,25 +1,29 @@
+import type {CoverDrawingMethod} from '../pipeline/short-cover-description.js';
+import { withWorkMutationScope } from "../utils/work-mutation-scope.js";
 import { createBuiltInWorkProfileRegistry } from "../harness/builtin-profiles.js";
 import { Type, type Static } from "@mariozechner/pi-ai";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@mariozechner/pi-agent-core";
 import type { PipelineRunner } from "../pipeline/runner.js";
 import { defaultChapterLength } from "../utils/length-metrics.js";
 import { mkdir, readFile, writeFile, readdir, rm, stat } from "node:fs/promises";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import {createHash} from 'node:crypto';
 import { StateManager } from "../state/manager.js";
 import { deleteLatestChapter } from "../state/chapter-delete.js";
 import { assertSafeBookId, deriveBookIdFromTitle } from "../utils/book-id.js";
 import { safeChildPath } from "../utils/path-safety.js";
+import { imageSize } from "image-size";
+import { rasterMimeType } from "../utils/raster-format.js";
 import { readArtifactRevision } from "../harness/artifact-reader.js";
 import {currentWorkSourceSets} from '../harness/source-sets.js';
 import { currentExecutionAuthorRequest } from "../harness/execution-evidence.js";
-import { createPlayPresentation } from "../play/play-presentation.js";
 import { toPosixPath } from "../utils/posix-path.js";
 import {
   type Platform,
   type BookConfig,
   type FanficMode,
 } from "../models/book.js";
+import { SHORT_FICTION_DEFAULT_COVER_SIZE } from "../agents/short-fiction.js";
 import { generateShortFictionCover, runShortFictionProduction, reviseShortFictionProduction } from "../pipeline/short-fiction-runner.js";
 import { runInteractiveFilmCreation, runScriptCreation, runStoryboardCreation } from "../pipeline/script-storyboard-runner.js";
 import {FilmRequirementsSchema}from'../interactive-film/delivery-requirements.js';
@@ -31,7 +35,7 @@ import {
   listBookReferences,
   unbindBookReference,
 } from "../references/book-references.js";
-import {loadChapterSource,loadChapterArtifactSource} from "./chapter-import-source.js";
+import {loadChapterSource,loadChapterArtifactSource,continuationChapter,ContinuationSourceSchema,type ChapterSelection} from "./chapter-import-source.js";
 import { splitChapters } from "../utils/chapter-splitter.js";
 import { measureJsonStructure, measureSourceText, numberSourceLines, splitSourceLines } from "../utils/source-text.js";
 import type { ScriptTargetFormat } from "../agents/script-storyboard.js";
@@ -176,6 +180,10 @@ function validateSuggestedActions(value: readonly SuggestedActionParamType[] | u
 // ---------------------------------------------------------------------------
 // 1. Proposed Action Tool (propose_action)
 // ---------------------------------------------------------------------------
+
+const ContinuationSelection = Type.Union([Type.Literal("all"),Type.Array(Type.Integer({minimum:1}),{minItems:1,uniqueItems:true})],{
+  description:"Select the source chapter positions authorized for import, in original order, numbered from 1 (e.g. [1,2,3] for the first three). Use all only for the entire source. Required for a new author-requested import; resume inherits the saved selection. targetChapters is the target book length, not an import limit.",
+});
 
 const ProposeActionParams = Type.Object({
   action: Type.Union([
@@ -351,6 +359,7 @@ const ProposeActionParams = Type.Object({
     maxChapterLength: Type.Optional(Type.Integer({minimum:1,description:"Explicit maximum chapter length."})),
   }, { description: "Structured execution args for action=fanfic_init. This creates the book directly after confirmation." })),
   continuationImport: Type.Optional(Type.Object({
+    sourceChapters: Type.Optional(ContinuationSelection),
     instruction: Type.Optional(Type.String({ description: "Explicit future story direction and constraints supplied by the user; preserve them when importing the source." })),
     bookId: Type.Optional(Type.String({ description: "Existing target book id. Omit when creating a new continuation book." })),
     title: Type.Optional(Type.String({ description: "New continuation book title when bookId is omitted." })),
@@ -1158,6 +1167,26 @@ export function createImportChaptersTool(
       const sourcePath = params.sourcePath?.trim();
       if ([params.source,sourceText,sourcePath].filter(Boolean).length!==1)throw Object.assign(new Error('Supply exactly one registered source reference, sourcePath or host-supplied sourceText.'),{code:'IMPORT_SOURCE_INVALID'});
       const targetWork=await loadWorkManifest(projectRoot,targetBookId);
+      const stored = targetWork.metadata.continuationSource;
+      const checkpoint = stored === undefined ? undefined : ContinuationSourceSchema.parse(stored);
+      if (checkpoint?.status === 'pending') {
+        const pathMatches = sourcePath && toPosixPath(relative(projectRoot,resolve(projectRoot,sourcePath)))===checkpoint.path;
+        let referenceMatches = false;
+        if (params.source) {
+          const ref=params.source;
+          const pin=checkpoint.sources.find(item=>item.sourceWorkId===ref.workId&&item.sourceArtifactId===ref.artifactId);
+          if (pin?.sourceRevisionId && (!ref.revisionId || ref.revisionId===pin.sourceRevisionId)) {
+            const {revision}=await readArtifactRevision({projectRoot,workId:ref.workId,artifactId:ref.artifactId,revisionId:pin.sourceRevisionId});
+            referenceMatches = `works/${ref.workId}/${revision.path}`===checkpoint.path;
+          }
+        }
+        if ((!pathMatches && !referenceMatches) || params.importMode==='series') {
+          throw Object.assign(new Error("Resume the pending continuation with its original source."),{code:"CONTINUATION_SOURCE_CHANGED"});
+        }
+        return createContinuationImportTool(pipeline,targetBookId,projectRoot,options).execute(_toolCallId,{
+          bookId:targetBookId,sourcePath:checkpoint.path,resumeFrom:params.resumeFrom,splitPattern:params.splitPattern,
+        },_signal,onUpdate);
+      }
       let sourceReferences:Awaited<ReturnType<typeof loadChapterSource>>['lineage']=[];
       let chapters;
       if(params.source){
@@ -1513,6 +1542,7 @@ const ContinuationImportParams = Type.Object({
   instruction: Type.Optional(Type.String({minLength:1,description:"Preserve the user's explicit future story direction, required ending and continuation constraints. These govern the new outline; do not replace them with a plot inferred from the source."})),
   bookId: Type.Optional(Type.String({ description: "Existing target book id. Omit to create a new continuation book." })),
   title: Type.Optional(Type.String({ description: "New book title when bookId is omitted." })),
+  sourceChapters: Type.Optional(ContinuationSelection),
   sourcePath: Type.String({ description: "Project-relative uploaded novel file or chapter directory." }),
   splitPattern: Type.Optional(Type.String({ description: "Optional custom chapter-heading regex source." })),
   resumeFrom: Type.Optional(Type.Integer({
@@ -1548,41 +1578,55 @@ export function createContinuationImportTool(
       const sourcePath = safeChildPath(projectRoot, params.sourcePath);
       const state = new StateManager(projectRoot);
       const requestedBookId = params.bookId ?? activeBookId ?? undefined;
-      let bookId: string;
-      let created = false;
-      if (requestedBookId) {
-        bookId = resolveToolBookId("continuation_import", requestedBookId, activeBookId);
-        await state.loadBookConfig(bookId);
-      } else {
-        if (!params.title?.trim()) {
-          throw new Error("continuation_import requires title when no existing bookId is selected.");
-        }
-        const book = buildAgentBookConfig({ ...params, title: params.title.trim() });
-        const resumingDraft = await assertBookCreatable(projectRoot, book.id);
-        await pipeline.prepareDraftBook(book);
-        bookId = book.id;
-        created = true;
-        if (resumingDraft) {
-          onUpdate?.(textResult(`Resuming continuation import for draft Work "${bookId}"...`));
-        }
+      if (!requestedBookId && !params.title?.trim()) throw Object.assign(new Error("A new continuation needs a title."), {code:"CONTINUATION_TITLE_REQUIRED"});
+      const newBook = requestedBookId ? undefined : buildAgentBookConfig({...params,title:params.title!.trim()});
+      const bookId = newBook ? newBook.id : resolveToolBookId("continuation_import", requestedBookId!, activeBookId);
+      const created = newBook !== undefined;
+      const resumingDraft = newBook ? await assertBookCreatable(projectRoot,bookId) : false;
+      const existing = !created || resumingDraft ? await loadWorkManifest(projectRoot,bookId) : undefined;
+      const stored = existing?.metadata.continuationSource;
+      const pinned = stored === undefined ? undefined : ContinuationSourceSchema.parse(stored);
+      const path = toPosixPath(relative(projectRoot,sourcePath));
+      const legacyResume = !pinned && params.resumeFrom!==undefined && existing && existing.lineage.length>0;
+      if (!pinned && !legacyResume && params.sourceChapters===undefined && currentExecutionAuthorRequest()) {
+        throw Object.assign(new Error("Specify sourceChapters from the original request before importing a new source."),{code:"CONTINUATION_SOURCE_SELECTION_REQUIRED"});
       }
-
-      const existingChapterCount = (await state.getNextChapterNumber(bookId)) - 1;
-      const draftWork = created ? await loadWorkManifest(projectRoot, bookId) : null;
-      if (existingChapterCount > 0 && params.resumeFrom === undefined && draftWork?.status !== "draft") {
-        throw new Error(`Book "${bookId}" already has ${existingChapterCount} chapter(s); resumeFrom is required.`);
+      const selection: ChapterSelection = params.sourceChapters ?? pinned?.chapters ?? "all";
+      const splitPattern = params.splitPattern ?? pinned?.splitPattern ?? undefined;
+      if ((pinned && (pinned.path!==path || JSON.stringify(pinned.chapters)!==JSON.stringify(selection) || pinned.splitPattern!==(splitPattern??null))) ||
+          (legacyResume && selection!=="all")) {
+        throw Object.assign(new Error("Resume the original import with the same source and chapter selection."),{code:"CONTINUATION_SOURCE_CHANGED"});
       }
+      const importSources = pinned ? pinned.sources : legacyResume ? existing.lineage : [];
+      const source=await loadChapterSource(projectRoot,sourcePath,splitPattern,importSources,selection);
+      const chapters=source.chapters.map(continuationChapter);
+      const checksum=createHash('sha256').update(JSON.stringify(chapters)).digest('hex');
+      if (pinned && pinned.checksum!==checksum) throw Object.assign(new Error("The selected source chapters differ from the saved import."),{code:"CONTINUATION_SOURCE_CHANGED"});
+      if (params.targetChapters!==undefined && chapters.length>params.targetChapters) {
+        throw Object.assign(new Error("The selected import exceeds the requested total chapter count. Check sourceChapters before creating the Work."),{code:"CONTINUATION_TARGET_TOO_SMALL",selectedCount:chapters.length,targetChapters:params.targetChapters});
+      }
+      if (newBook) {
+        await pipeline.prepareDraftBook(newBook);
+        if (resumingDraft) onUpdate?.(textResult(`Resuming continuation import for draft Work "${bookId}"...`));
+      } else await state.loadBookConfig(bookId);
       const targetWork=await loadWorkManifest(projectRoot,bookId);
-      const source=await loadChapterSource(projectRoot,sourcePath,params.splitPattern,targetWork.lineage);
-      const chapters=source.chapters;
-      if(source.lineage.length){
-        const lineage=[...targetWork.lineage];
-        for(const reference of source.lineage)if(!lineage.some(item=>item.sourceWorkId===reference.sourceWorkId&&item.sourceArtifactId===reference.sourceArtifactId&&item.sourceRevisionId===reference.sourceRevisionId))lineage.push(reference);
-        await saveWorkManifest(projectRoot,{...targetWork,lineage});
+      const existingChapterCount=(await state.getNextChapterNumber(bookId))-1;
+      const nextMissing=existingChapterCount+1;
+      if (pinned?.status==='pending' && params.resumeFrom!==undefined && params.resumeFrom!==nextMissing) {
+        throw Object.assign(new Error(`Resume from the first uncommitted chapter (${nextMissing}).`),{
+          code:'CONTINUATION_RESUME_POSITION',recovery:{action:'adaptation__continuation_import',workId:bookId,
+            parameters:{...params,bookId,resumeFrom:nextMissing}},
+        });
       }
-      const resumeFrom = existingChapterCount > 0 && draftWork?.status === "draft"
-        ? params.resumeFrom ?? existingChapterCount + 1
-        : created ? undefined : params.resumeFrom;
+      if (pinned?.status!=='pending' && existingChapterCount>0 && params.resumeFrom===undefined && !(created && targetWork.status==="draft")) {
+        throw Object.assign(new Error("Specify resumeFrom when continuing an existing import."),{code:"CONTINUATION_RESUME_REQUIRED"});
+      }
+      const lineage=[...targetWork.lineage];
+      for(const reference of source.lineage)if(!lineage.some(item=>item.sourceWorkId===reference.sourceWorkId&&item.sourceArtifactId===reference.sourceArtifactId&&item.sourceRevisionId===reference.sourceRevisionId))lineage.push(reference);
+      const continuationSource={path,chapters:selection,sources:source.lineage,splitPattern:splitPattern??null,checksum};
+      await saveWorkManifest(projectRoot,{...targetWork,lineage,metadata:{...targetWork.metadata,continuationSource:{...continuationSource,status:"pending"}}});
+      const resumeFrom=pinned?.status==='pending' || (created && targetWork.status==='draft' && existingChapterCount>0)
+        ? nextMissing : created ? undefined : params.resumeFrom;
       const activatedSkills = resolveProductionToolSkills(options);
       onUpdate?.(textResult(`Importing ${chapters.length} chapter(s) into "${bookId}" and rebuilding story state...`));
       let result: Awaited<ReturnType<PipelineRunner["importChapters"]>>;
@@ -1596,8 +1640,8 @@ export function createContinuationImportTool(
             continuationInstruction:params.instruction,
           })
         ));
-        if (result.importedCount < 1) {
-          throw new Error(`Continuation import produced no persisted chapters for "${bookId}".`);
+        if (result.importedCount === 0 && !(pinned?.status==='pending' && existingChapterCount===chapters.length && resumeFrom===nextMissing)) {
+          throw Object.assign(new Error(`Continuation import produced no persisted chapters for "${bookId}".`),{code:'CONTINUATION_NO_CHAPTERS_IMPORTED'});
         }
       } catch (error) {
         if (created) await syncWorkSourceArtifacts({ projectRoot, workId: bookId, accept: false });
@@ -1621,7 +1665,7 @@ export function createContinuationImportTool(
             sourceReferences:source.lineage},
         });
       }
-      await mergeWorkMetadata(projectRoot, bookId, { creationKind: "continuation" });
+      await mergeWorkMetadata(projectRoot, bookId, {creationKind:"continuation",continuationSource:{...continuationSource,status:"completed"}});
       return textResult(
         `Imported ${result.importedCount} chapter(s) into "${bookId}". Next chapter: ${result.nextChapter}.`,
         {
@@ -1699,7 +1743,7 @@ const ShortFictionRunParams = Type.Object({
     description: "Optional image model. Usually omit and use the project cover model.",
   })),
   coverSize: Type.Optional(Type.String({
-    description: "Optional image size, default 1024x1360.",
+    description: `Requested width x height in pixels. The default mobile book cover is ${SHORT_FICTION_DEFAULT_COVER_SIZE} (exactly 3:4).`,
   })),
 });
 
@@ -1777,7 +1821,7 @@ export function createShortFictionRunTool(
         }),
       );
 
-      return textResult(
+      const output = textResult(
         [
           `Short fiction manuscript "${result.storyId}" saved with ${result.observations.length} observation(s).`,
           ...(result.delivery?[`Delivery checks: ${result.delivery.status}`]:[]),
@@ -1801,6 +1845,7 @@ export function createShortFictionRunTool(
           skillIds: activatedSkillIds(activatedSkills),
         },
       );
+      return result.coverImagePath?withCoverObservation(projectRoot,result.storyId,result.coverImagePath,output):output;
     },
   };
 }
@@ -1811,6 +1856,7 @@ export function createShortFictionRunTool(
 
 const ShortRevisionParams = Type.Object({
   instruction: Type.Optional(Type.String({minLength:1,description:"New revision instruction. Omit when resuming a saved operation."})),
+  replanOperationId:Type.Optional(Type.String({minLength:1,description:"Replan a rejected fixed-layout correction from its completed chapters, preserving the original author scope. Supply the operation ID alone."})),
   resumeOperationId: Type.Optional(Type.String({minLength:1,description:"Continue the saved operation returned in recovery. Supply this alone; its instructions, scope and completed chapters are restored."})),
   restartPendingRevision: Type.Optional(Type.Boolean({description:"Explicitly replace a pending revision with new instructions and archive its checkpoint. Omit during recovery."})),chapterCount:Type.Optional(Type.Integer({minimum:1,description:"Set only when the author explicitly changes the final chapter count. Omit to preserve it. Requires whole-manuscript scope."})),charsPerChapter:Type.Optional(Type.Integer({minimum:1})),maxChapterLength:Type.Optional(Type.Integer({minimum:1,description:"Explicit new maximum; omit to preserve the Work's existing length limit."})),chapterNumbers:Type.Optional(Type.Array(Type.Integer({minimum:1}),{description:"Only these chapters may change. Use [] to preserve every chapter while revising the book title, independent opening or outline. Omit for whole-manuscript scope."}))});
 
@@ -1822,7 +1868,7 @@ export function createShortFictionReviseTool(pipeline:PipelineRunner,projectRoot
     async execute(_id:string,params:Static<typeof ShortRevisionParams>,signal?:AbortSignal,onUpdate?:AgentToolUpdateCallback) {
       const skills=resolveProductionToolSkills(options);
       const result=await runPipelineWithAgentContext(pipeline,signal,skills,()=>reviseShortFictionProduction({
-        projectRoot,storyId:workId,direction:params.instruction ?? "",resumeOperationId:params.resumeOperationId,restartPendingRevision:params.restartPendingRevision,chapterCount:params.chapterCount,charsPerChapter:params.charsPerChapter,maxChapterLength:params.maxChapterLength,revisionChapterNumbers:params.chapterNumbers,cover:false,signal,
+        projectRoot,storyId:workId,direction:params.instruction ?? "",resumeOperationId:params.resumeOperationId,replanOperationId:params.replanOperationId,restartPendingRevision:params.restartPendingRevision,chapterCount:params.chapterCount,charsPerChapter:params.charsPerChapter,maxChapterLength:params.maxChapterLength,revisionChapterNumbers:params.chapterNumbers,cover:false,signal,
         onProgress:(message)=>onUpdate?.(textResult(message)),
         runtimes:{planner:pipeline.createAgentContext("short-outline"),writer:pipeline.createAgentContext("short-reviser"),draftReview:pipeline.createAgentContext("short-draft-review"),package:pipeline.createAgentContext("short-package")},
       }));
@@ -2120,6 +2166,17 @@ export function createInteractiveFilmCreationTool(
 // ---------------------------------------------------------------------------
 
 const GenerateCoverParams = Type.Object({
+  storyExcerpts: Type.Optional(Type.Array(Type.Object({
+    artifactId:Type.String({minLength:1}),revisionId:Type.String({minLength:1}),
+    startLine:Type.Integer({minimum:1}),endLine:Type.Integer({minimum:1}),
+  },{additionalProperties:false}),{description:"Exact line ranges from current registered text in this Work. Use passages that establish a visible story fact. Omitting this on an edit carries forward existing excerpt selections; an empty list clears them. The renderer receives the original wording."})),
+  styleReferences: Type.Optional(Type.Array(Type.Object({
+    workId: Type.String({minLength: 1}), artifactId: Type.String({minLength: 1}), revisionId: Type.String({minLength: 1}),
+  }, {additionalProperties: false}), {minItems: 1, description: "When the author specifies registered visual references, select the exact image revisions inspected in the source Work. These guide illustration and layout; their characters and lettering belong to the examples."})),
+  visualBriefMode: Type.Optional(Type.Union([Type.Literal("amend"), Type.Literal("replace")], {
+    description: "For a packaged work, amend adds coverPrompt to its existing design. For an author-requested redesign, replace uses coverPrompt as the complete new visual brief. Include all author-retained visual requirements. newComposition controls use of the previous image independently.",
+  })),
+  newComposition: Type.Optional(Type.Boolean({description:"Create a fresh composition from the visual brief. Use true when the author requests a newly drawn cover independent of the existing image. Otherwise an existing cover supplies the image-edit reference."})),
   includeTitle: Type.Optional(Type.Boolean({ description: "Render the title in the final cover. Set false only when the user requests an unlettered background." })),
   title: Type.String({
     description: "Required book or short-fiction title. Use the real story title when regenerating an existing cover.",
@@ -2140,22 +2197,55 @@ const GenerateCoverParams = Type.Object({
     description: "Optional image model. Usually omit and use Studio cover config.",
   })),
   coverSize: Type.Optional(Type.String({
-    description: "Optional image size, default 1024x1360.",
+    description: `Requested width x height in pixels. The default mobile book cover is ${SHORT_FICTION_DEFAULT_COVER_SIZE} (exactly 3:4).`,
   })),
 });
 
 type GenerateCoverParamsType = Static<typeof GenerateCoverParams>;
 
+function rasterDimensions(bytes: Uint8Array) {
+  try {
+    const {width, height} = imageSize(bytes);
+    return {pixelWidth:width, pixelHeight:height};
+  } catch (cause) {
+    throw Object.assign(new Error('The image header does not contain readable pixel dimensions.', {cause}), {code:'IMAGE_DIMENSIONS_UNREADABLE'});
+  }
+}
+
+async function withCoverObservation(projectRoot:string,workId:string,path:string,result:AgentToolResult<unknown>):Promise<AgentToolResult<unknown>>{
+  const work=await loadWorkManifest(projectRoot,workId);
+  const artifact=work.artifacts.find(item=>item.revisions.some(revision=>revision.id===item.currentRevisionId&&`works/${workId}/${revision.path}`===path));
+  if(!artifact?.currentRevisionId)throw Object.assign(new Error('The generated cover has no registered image revision.'),{code:'COVER_ARTIFACT_NOT_FOUND',workId,path});
+  const observation=await createReadTool(projectRoot,{workId}).execute('generated-cover',{artifactId:artifact.id,revisionId:artifact.currentRevisionId});
+  const {kind, pixelWidth, pixelHeight} = observation.details as {kind:string; pixelWidth?:number; pixelHeight?:number};
+  if (kind !== 'artifact_image_read') throw Object.assign(new Error('The registered cover is not a readable image.'), {code:'COVER_ARTIFACT_NOT_IMAGE',workId,path});
+  const details = {...result.details as object,coverArtifactId:artifact.id,coverRevisionId:artifact.currentRevisionId,pixelWidth,pixelHeight};
+  const image = observation.content.find(item=>item.type==="image")!;
+  if (pixelWidth! <= 225 && pixelHeight! <= 300) return {...result,content:[...result.content,...observation.content],details};
+  const {default: sharp} = await import("sharp");
+  const preview = await sharp(Buffer.from(image.data,"base64")).resize({width:225,height:300,fit:"inside"}).png().toBuffer({resolveWithObject:true});
+  const thumbnail = {width:preview.info.width,height:preview.info.height,mimeType:"image/png",sourceRevisionId:artifact.currentRevisionId};
+  return {...result,content:[...result.content,
+    {type:"text",text:JSON.stringify({kind:"cover_thumbnail",...thumbnail})},{type:"image",mimeType:"image/png",data:preview.data.toString("base64")},
+    ...observation.content],details:{...details,thumbnail}};
+}
+
 export function createGenerateCoverTool(
   projectRoot: string,
-  options: { readonly actionPayload?: ActionPayload; readonly activeWorkId?: string } = {},
+  options: {
+    readonly actionPayload?: ActionPayload;
+    readonly activeWorkId?: string;
+    readonly drawingMethod?: CoverDrawingMethod;
+    readonly requiredStorySourceQuote?: () => string | null | undefined;
+  } = {},
 ): AgentTool<typeof GenerateCoverParams> & { readonly artifactsCommitted: true } {
   return {
     artifactsCommitted: true,
     name: "generate_cover",
     description:
       "Generate only a cover image and cover prompt from a title/synopsis/visual direction. " +
-      "Use this when the user asks to create/regenerate a cover or revise the cover prompt through chat, without rerunning story generation.",
+      "Use this when the user asks to create/regenerate a cover or revise the cover prompt through chat, without rerunning story generation. Returns the actual generated pixels. Inspect them against the requested title and visual requirements before reporting completion; continue an authorized correction when required content is missing." +
+      (options.drawingMethod?.status==="applied" ? "\nWhen writing the drawing direction, apply the cover method to the author request and the registered story sources:\n"+options.drawingMethod.references.map(r=>r.body).join("\n") : ""),
     label: "Generate Cover",
     parameters: GenerateCoverParams,
     async execute(
@@ -2167,26 +2257,31 @@ export function createGenerateCoverTool(
       onUpdate?.(textResult("Generating cover image..."));
       const coverPayload = options.actionPayload?.generateCover;
       const result = await generateShortFictionCover({
-        projectRoot,
+        projectRoot, drawingMethod:options.drawingMethod,
         workId: options.activeWorkId,
         title: coverPayload?.title ?? params.title,
         intro: coverPayload?.intro ?? params.intro,
         sellingPoints: coverPayload?.sellingPoints ?? params.sellingPoints,
         coverPrompt: coverPayload?.coverPrompt ?? params.coverPrompt,
         includeTitle: params.includeTitle,
+        newComposition: params.newComposition,
+        visualBriefMode: params.visualBriefMode,
+        styleReferences: params.styleReferences,
+        storyExcerpts: params.storyExcerpts,
+        requiredStorySourceQuote: options.requiredStorySourceQuote?.() ?? undefined,
         outputDir: coverPayload?.outputDir ?? params.outputDir,
         coverModel: params.coverModel,
         coverSize: params.coverSize,
         signal: _signal,
       });
-      return textResult(
+      return withCoverObservation(projectRoot,result.workId,result.coverImagePath,textResult(
         [
           `Cover generated for "${result.title}".`,
           `Cover prompt: ${result.coverPromptPath}`,
           `Cover image: ${result.coverImagePath}`,
         ].join("\n"),
         { kind: "cover_generated", ...result },
-      );
+      ));
     },
   };
 }
@@ -2240,8 +2335,9 @@ export function createPlayStartTool(
   sessionId: string,
   playMode?: "open" | "guided",
   options: PlayStartToolOptions = {},
-): AgentTool<typeof PlayStartParams> {
+): AgentTool<typeof PlayStartParams> & {artifactsCommitted: true} {
   return {
+    artifactsCommitted: true,
     name: "play_start",
     description:
       "Start an interactive InkOS Play world directly from chat. " +
@@ -2273,119 +2369,113 @@ export function createPlayStartTool(
       const visualContract = playPayload?.visualContract ?? params.visualContract;
       const initialScene = playPayload?.initialScene?.trim() || params.initialScene;
       const playLanguage = playPayload?.language ?? params.language ?? options.language ?? "zh";
-      const existingWorld = await store.loadWorld(worldId);
-      const world = existingWorld
-        ? await store.updateWorld(worldId, {
-            premise: premise?.trim() ?? existingWorld.premise,
-            worldContract: worldContract?.trim() ?? existingWorld.worldContract,
-            visualContract: visualContract?.trim() ?? existingWorld.visualContract,
-            mode: playMode ?? params.mode ?? existingWorld.mode,
-            choiceCount:playPayload?.choiceCount??params.choiceCount??existingWorld.choiceCount,
-          }, { accept: false })
-        : await store.createWorld({
-            id: worldId,
-            title: title.trim(),
-            premise: premise?.trim() ?? "",
-            worldContract: worldContract?.trim() ?? "",
-            visualContract: visualContract?.trim() ?? "",
-            mode: playMode ?? params.mode ?? "open",
-            choiceCount:playPayload?.choiceCount??params.choiceCount??((playMode??params.mode)==='guided'?2:undefined),
-            language: playLanguage,
-          });
-      await store.ensureRun(world.id, runId);
-
-      const existingTranscript = await store.readTranscript(world.id, runId);
-      const sceneText = (initialScene?.trim() || (world.language === "en"
-        ? [`You enter "${world.title}".`, world.premise || "The scene is set. Make your first move."].join("\n")
-        : [`你进入「${world.title}」。`, world.premise || "场景已经就位，等待你的第一个动作。"].join("\n"))).trim();
-      const suggestedActions = world.mode === "guided"
-        ? validateSuggestedActions(playPayload?.suggestedActions ?? params.suggestedActions)
-        : [];
-      if(world.mode==='guided'&&world.choiceCount!==undefined&&suggestedActions.length!==world.choiceCount)throw Object.assign(new Error(`Opening requires ${world.choiceCount} choices; received ${suggestedActions.length}`),{code:'PLAY_CHOICE_COUNT_MISMATCH',expected:world.choiceCount,actual:suggestedActions.length});
-      let seed: PlayOpeningSeedResult | null = null;
-      let graph;
-      try {
-        const db = createPlayDB(store.runDir(world.id, runId));
+      return withWorkMutationScope(projectRoot, worldId, () => new StateManager(projectRoot).acquireBookLock(worldId), async () => {
+        const existingWorld = await store.loadWorld(worldId);
+        const transcript = await store.readTranscript(worldId, runId);
+        if (transcript.length && !existingWorld) {
+          throw Object.assign(new Error("The saved run has no world definition."), {code:"PLAY_OPENING_RECOVERY_CONFLICT"});
+        }
+        const resumed = transcript.length > 0;
+        const mode = playMode ?? params.mode ?? existingWorld?.mode ?? "open";
+        const choiceCount = playPayload?.choiceCount ?? params.choiceCount ?? (existingWorld ? existingWorld.choiceCount : mode === "guided" ? 2 : undefined);
+        const saved = resumed ? await store.readPresentation(worldId, runId) : null;
+        if (resumed && (!saved || saved.suggestedActions === null)) {
+          throw Object.assign(new Error("The saved run does not identify its current scene and choices."), {code:"PLAY_PRESENTATION_UNAVAILABLE"});
+        }
+        const suggestedActions = resumed ? saved!.suggestedActions! : mode === "guided"
+          ? validateSuggestedActions(playPayload?.suggestedActions ?? params.suggestedActions) : [];
+        if (!resumed && mode === "guided" && choiceCount !== undefined && suggestedActions.length !== choiceCount) {
+          throw Object.assign(new Error(`Opening requires ${choiceCount} choices; received ${suggestedActions.length}`), {code:"PLAY_CHOICE_COUNT_MISMATCH",expected:choiceCount,actual:suggestedActions.length});
+        }
+        const world = resumed ? existingWorld! : existingWorld
+          ? await store.updateWorld(worldId, {
+              premise: premise?.trim() ?? existingWorld.premise,
+              worldContract: worldContract?.trim() ?? existingWorld.worldContract,
+              visualContract: visualContract?.trim() ?? existingWorld.visualContract, mode, choiceCount,
+            }, { accept: false })
+          : await store.createWorld({
+              id: worldId, title: title.trim(), premise: premise?.trim() ?? "", worldContract: worldContract?.trim() ?? "",
+              visualContract: visualContract?.trim() ?? "", mode, choiceCount, language: playLanguage,
+            });
+        await store.ensureRun(world.id, runId);
+        const sceneText = saved ? saved.sceneText : (initialScene?.trim() || (world.language === "en"
+          ? [`You enter "${world.title}".`, world.premise || "The scene is set. Make your first move."].join("\n")
+          : [`你进入「${world.title}」。`, world.premise || "场景已经就位，等待你的第一个动作。"].join("\n"))).trim();
+        let seed: PlayOpeningSeedResult | null = null;
+        let graph;
         try {
-          seed = await runPipelineWithAgentContext(
-            pipeline,
-            _signal,
-            activatedSkills,
-            () => {
-              const ctx = pipeline.createAgentContext("play");
-              const runner = options.runnerFactory?.({
-                projectRoot,
-                worldId: world.id,
-                runId,
-                ctx,
-                db,
-              }) ?? new PlayRunner({
-                projectRoot,
-                worldId: world.id,
-                runId,
-                ctx,
-                db,
-              });
-              return runner.seedOpening({ sceneText, suggestedActions });
-            },
-          );
+          const db = createPlayDB(store.runDir(world.id, runId));
+          try {
+            if (!resumed) seed = await runPipelineWithAgentContext(
+              pipeline,
+              _signal,
+              activatedSkills,
+              () => {
+                const ctx = pipeline.createAgentContext("play");
+                const runner = options.runnerFactory?.({
+                  projectRoot,
+                  worldId: world.id,
+                  runId,
+                  ctx,
+                  db,
+                }) ?? new PlayRunner({
+                  projectRoot,
+                  worldId: world.id,
+                  runId,
+                  ctx,
+                  db,
+                });
+                return runner.seedOpening({ sceneText, suggestedActions });
+              },
+            );
+            _signal?.throwIfAborted();
+            graph = db.snapshot();
+          } finally {
+            closePlayDB(db);
+          }
+
+          if (!graph?.entities?.some((entity) => entity.id === "actor_player")
+            || !graph.entities.some((entity) => entity.id !== "actor_player")) {
+            throw new Error(world.language === "en"
+              ? "Play opening state is incomplete: no usable player/world graph was created."
+              : "互动世界开场状态不完整：没有生成可用的玩家与世界图谱。");
+          }
+
+          if (!resumed) {
+            await store.commitOpening(world, runId, sceneText, suggestedActions);
+          } else {
+            const state = await store.loadCurrentState(world.id, runId);
+            if (!state || state.turn !== saved!.turn) throw Object.assign(new Error("Saved scene and run state have different turns."), {code:"PLAY_OPENING_RECOVERY_CONFLICT"});
+            await store.registerPlayedWorld(world, runId, state, saved!);
+          }
+        } catch (error) {
           _signal?.throwIfAborted();
-          graph = db.snapshot();
-        } finally {
-          closePlayDB(db);
+          try { await syncWorkSourceArtifacts({ projectRoot, workId: world.id, accept: false }); }
+          catch (syncError) { throw new AggregateError([error,syncError], "Opening failed and its candidate state could not be recorded."); }
+          throw error;
         }
 
-        if (!graph?.entities?.some((entity) => entity.id === "actor_player")
-          || !graph.entities.some((entity) => entity.id !== "actor_player")) {
-          throw new Error(world.language === "en"
-            ? "Play opening state is incomplete: no usable player/world graph was created."
-            : "互动世界开场状态不完整：没有生成可用的玩家与世界图谱。");
-        }
-
-        if (existingTranscript.length === 0) {
-          await store.savePresentation(world.id, runId, createPlayPresentation(0, sceneText, suggestedActions));
-          await store.saveCurrentState(world.id, runId, {
-            turn: 0,
+        return textResult(
+          sceneText,
+          {
+            kind: "play_world_started",
+            presentation: "immersive-scene",
+            workId: world.id,
             worldId: world.id,
             runId,
+            title: world.title,
             mode: world.mode,
             premise: world.premise,
             worldContract: world.worldContract,
             visualContract: world.visualContract,
-          });
-          await store.appendTranscriptTurn(world.id, runId, {
-            role: "assistant",
-            content: sceneText,
-            suggestedActions: [...suggestedActions],
-            timestamp: Date.now(),
-          });
-        }
-      } catch (error) {
-        _signal?.throwIfAborted();
-        await syncWorkSourceArtifacts({ projectRoot, workId: world.id, accept: false });
-        throw error;
-      }
-
-      return textResult(
-        sceneText,
-        {
-          kind: "play_world_started",
-          presentation: "immersive-scene",
-          workId: world.id,
-          worldId: world.id,
-          runId,
-          title: world.title,
-          mode: world.mode,
-          premise: world.premise,
-          worldContract: world.worldContract,
-          visualContract: world.visualContract,
-          sceneText,
-          suggestedActions,
-          skillIds: activatedSkillIds(activatedSkills),
-          ...(seed ? { seedMutation: seed.mutation } : {}),
-          ...(graph ? { graph } : {}),
-        },
-      );
+            sceneText,
+            suggestedActions,
+            skillIds: activatedSkillIds(activatedSkills),
+            ...(seed ? { seedMutation: seed.mutation } : {}),
+            ...(graph ? { graph } : {}),
+          },
+        );
+      });
     },
   };
 }
@@ -2401,6 +2491,7 @@ const PlayStepParams = Type.Object({
 type PlayStepParamsType = Static<typeof PlayStepParams>;
 
 export interface PlayStepToolOptions extends SkillAwareProductionOptions {
+  readonly choice?: ActionPayload["playChoice"];
   readonly language?: "zh" | "en";
   readonly runnerFactory?: (input: {
     readonly projectRoot: string;
@@ -2667,7 +2758,8 @@ export function createPlayStepTool(
       _signal?: AbortSignal,
       onUpdate?: AgentToolUpdateCallback,
     ): Promise<AgentToolResult<unknown>> {
-      const input = (currentExecutionAuthorRequest() ?? params.input).trim();
+      const authorInput = currentExecutionAuthorRequest() ?? params.input;
+      const input = authorInput.trim();
       if (!input) throw new Error("Play input is empty.");
       const store = new PlayStore(projectRoot);
       // The play world is bound to this chat session (worldId === sessionId).
@@ -2678,6 +2770,15 @@ export function createPlayStepTool(
         throw new Error(options.language === "en"
           ? "There is no interactive world to advance yet. Start one with play_start first."
           : "还没有可推进的互动世界。先用 play_start 开一局。");
+      }
+      if (options.choice) {
+        const presentation = await store.readPresentation(worldId, runId);
+        if (world.mode !== "guided" || presentation?.renderId !== options.choice.renderId) {
+          throw Object.assign(new Error("This choice belongs to a different scene. Reopen the current choices."), { code: "PLAY_CHOICE_STALE" });
+        }
+        if (presentation.suggestedActions?.[options.choice.index] !== authorInput) {
+          throw Object.assign(new Error("The selected option and submitted action differ."), { code: "PLAY_CHOICE_MISMATCH" });
+        }
       }
       const target = { worldId, runId, world };
       const activatedSkills = resolveProductionToolSkills(options);
@@ -2977,7 +3078,7 @@ export function createDeleteLatestChapterTool(
 
 const ResyncChapterStateParams = Type.Object({
   bookId: Type.Optional(Type.String({ description: "Book ID. Omit to use the active book." })),
-  chapterNumber: Type.Optional(Type.Number({ description: "Latest chapter number to rebuild from its persisted body. Omit to use the latest chapter." })),
+  chapterNumber: Type.Optional(Type.Number({ description: "Saved chapter to resynchronize. Its dependent state checkpoints are rebuilt through the latest chapter. Omit to start at the first pending chapter, or the latest chapter when state is current." })),
   allowNewHooks: Type.Optional(Type.Boolean({
     description:
       "Whether settlement may create brand-new hook IDs. Set false when the user asks to preserve stable hook IDs, avoid replacement hooks, or only repair existing truth state.",
@@ -2993,7 +3094,7 @@ export function createResyncChapterStateTool(
     name: "resync_chapter_state",
     description:
       "Keep the persisted chapter body unchanged, rebuild its derived story state, summaries, and hooks from the previous chapter snapshot, then run a fresh audit. " +
-      "Use after an explicit chapter edit or when the user asks to repair/synchronize truth state without rewriting prose. Only the latest chapter is supported.",
+      "Use after an explicit chapter edit or when the user asks to repair/synchronize truth state without rewriting prose. Rebuild the selected or first pending checkpoint and the dependent saved chapters in order.",
     label: "Resync Chapter State",
     parameters: ResyncChapterStateParams,
     async execute(_toolCallId, params, signal): Promise<AgentToolResult<unknown>> {
@@ -3009,14 +3110,18 @@ export function createResyncChapterStateTool(
       );
       const observations = result.audit.observations;
       const zh = options.language !== "en";
+      const rebuilt = result.chapter.rebuiltChapters;
+      const reused = result.chapter.reusedChapters;
       const summary = [
-        zh
-          ? `第 ${result.chapter.chapterNumber} 章正文未改动；状态、摘要与伏笔已重建，记录 ${observations.length} 条审查观察。`
-          : `Chapter ${result.chapter.chapterNumber} prose was unchanged; state, summaries, and hooks were rebuilt with ${observations.length} review observation(s).`,
+        rebuilt.length
+          ? (zh ? `已按顺序重建第 ${rebuilt.join("、")} 章的状态、摘要与伏笔。` : `Rebuilt state, summaries and hooks for chapters ${rebuilt.join(", ")} in order.`)
+          : (zh ? `本次请求已重建第 ${reused.join("、")} 章，已核对这些检查点的版本。` : `Verified checkpoints already rebuilt in this request for chapters ${reused.join(", ")}.`),
+        zh ? `第 ${result.audit.chapterNumber} 章正文复核完成，记录 ${observations.length} 条观察。` : `Audited chapter ${result.audit.chapterNumber} with ${observations.length} observations.`,
         ...observations.map((observation) => `- ${observation.code}: ${observation.summary}`),
       ].join("\n");
       return textResult(summary, {
         kind: "chapter_state_resynced",
+        rebuiltChapters:rebuilt, reusedChapters:reused, auditedChapter:result.audit.chapterNumber,
         workId: bookId,
         bookId,
         chapterNumber: result.chapter.chapterNumber,
@@ -3093,12 +3198,14 @@ export function createReadTool(
         const workId = params.workId ?? options.workId;
         if (!workId) throw Object.assign(new Error("Select a Work from workspace__list_works."), { code: "WORK_REQUIRED" });
         const { artifact, revision, bytes } = await readArtifactRevision({ projectRoot, workId, artifactId: params.artifactId, revisionId: params.revisionId });
-        if (revision.contentType === 'image/png' || revision.contentType === 'image/jpeg') {
+        if (['image/png','image/jpeg','image/webp'].includes(revision.contentType)) {
           if(params.startLine!==undefined||params.lineCount!==undefined)throw Object.assign(new Error('Read the complete image without text pagination.'),{code:'ARTIFACT_IMAGE_PAGINATION'});
           if(bytes.length>10*1024*1024)throw Object.assign(new Error('The registered image exceeds the 10 MiB visual observation limit.'),{code:'ARTIFACT_IMAGE_TOO_LARGE',byteLength:bytes.length});
+          const mimeType = rasterMimeType(bytes);
+          if (!mimeType) throw Object.assign(new Error("The registered image has an unsupported file signature."), {code:"IMAGE_FORMAT_UNSUPPORTED"});
           const details={kind:'artifact_image_read',workId,artifactId:artifact.id,revisionId:revision.id,path:revision.path,
-            status:revision.status,checksum:revision.checksum,mimeType:revision.contentType,byteLength:bytes.length,contentScope:'full_artifact'};
-          return {content:[{type:'text',text:JSON.stringify(details)},{type:'image',mimeType:revision.contentType,data:bytes.toString('base64')}],details};
+            status:revision.status,checksum:revision.checksum,mimeType,...(mimeType!==revision.contentType?{registeredMimeType:revision.contentType}:{}),...rasterDimensions(bytes),byteLength:bytes.length,contentScope:'full_artifact'};
+          return {content:[{type:'text',text:JSON.stringify(details)},{type:'image',mimeType,data:bytes.toString('base64')}],details};
         }
         if (!revision.contentType.startsWith("text/") && !["application/json", "application/yaml"].includes(revision.contentType)) {
           throw Object.assign(new Error("Use the artifact viewer for this binary revision."), { code: "ARTIFACT_NOT_TEXT" });
@@ -3135,12 +3242,11 @@ export function createReadTool(
         throw error;
       }
       const checksum=`sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-      const mimeType=bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))?'image/png'
-        :bytes[0]===255&&bytes[1]===216&&bytes[2]===255?'image/jpeg':undefined;
+      const mimeType=rasterMimeType(bytes);
       const details={kind:mimeType?'file_image_read':'file_read',path:params.path,checksum,byteLength:bytes.length,contentScope:'full_file'};
       if(mimeType){
         if(bytes.length>10*1024*1024)throw Object.assign(new Error('The image exceeds the 10 MiB visual observation limit.'),{code:'FILE_IMAGE_TOO_LARGE',byteLength:bytes.length});
-        const imageDetails={...details,mimeType};
+        const imageDetails={...details,mimeType,...rasterDimensions(bytes)};
         return{content:[{type:'text',text:JSON.stringify(imageDetails)},{type:'image',mimeType,data:bytes.toString('base64')}],details:imageDetails};
       }
       let content:string;

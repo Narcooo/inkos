@@ -157,6 +157,7 @@ export const FanficCreateActionPayloadSchema = z.object({
 );
 
 export const ContinuationImportActionPayloadSchema = z.object({
+  sourceChapters: z.union([z.literal("all"),z.array(z.number().int().positive()).min(1)]).optional(),
   instruction: z.string().min(1).optional(),
   bookId: z.string().min(1).optional(),
   title: z.string().min(1).optional(),
@@ -207,11 +208,23 @@ export const ImitationCreateActionPayloadSchema = z.object({
   { message: "imitationCreate requires source, sources, referenceText or referencePath" },
 );
 
+export const PlayChoiceSchema = z.object({
+  renderId: z.string().min(1),
+  index: z.number().int().nonnegative(),
+}).strict();
+
+export type PlayChoice = z.infer<typeof PlayChoiceSchema>;
+
+export function samePlayChoice(left: PlayChoice | undefined, right: PlayChoice | undefined): boolean {
+  return left?.renderId === right?.renderId && left?.index === right?.index;
+}
+
 export const ActionPayloadSchema = z.object({
   createBook: CreateBookActionPayloadSchema.optional(),
   writeNext: WriteNextActionPayloadSchema.optional(),
   shortRun: ShortRunActionPayloadSchema.optional(),
   playStart: PlayStartActionPayloadSchema.optional(),
+  playChoice: PlayChoiceSchema.optional(),
   generateCover: GenerateCoverActionPayloadSchema.optional(),
   scriptCreate: ScriptCreateActionPayloadSchema.optional(),
   storyboardCreate: StoryboardCreateActionPayloadSchema.optional(),

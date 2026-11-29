@@ -84,7 +84,13 @@ describe("reviewStoryGraph new rules", () => {
       ],
       endings: [{ id: "g1", nodeId: "e", title: "好", type: "good" }],
     });
-    expect(codes(graph)).toContain("ILLUSORY_BRANCH");
+    const report=reviewStoryGraph(graph);
+    expect(report.issues.filter(issue=>issue.code==="ILLUSORY_BRANCH")).toMatchObject([{level:"info",nodeIds:["branch"]}]);
+    expect(report.sharedChoiceOutcomes.groups).toMatchObject([{nodeId:"branch",targetNodeId:"e",choiceIds:["c1","c2"]}]);
+    const gated=g({...graph,variables:[{name:"signed",type:"flag",default:false}],nodes:graph.nodes.map(node=>node.id==="branch"
+      ? {...node,choices:node.choices.map((choice,index)=>({...choice,condition:{var:"signed",op:"==",value:index===0}}))}
+      : node)});
+    expect(codes(gated)).not.toContain("ILLUSORY_BRANCH");
   });
 
 

@@ -3,11 +3,11 @@ import { useState, useEffect, useCallback } from "react";
 export type HashRoute =
   | { page: "dashboard" }
   | { page: "chat" }
-  | { page: "book"; bookId: string }
+  | { page: "book"; bookId: string; sessionId?: string }
   | { page: "book-settings"; bookId: string }
   | { page: "book-create" }
   | { page: "work"; workId: string }
-  | { page: "work-chat"; workId: string; profileId: string }
+  | { page: "work-chat"; workId: string; profileId: string; sessionId?:string }
   | { page: "services" }
   | { page: "project-settings" }
   | { page: "service-detail"; serviceId: string }
@@ -27,6 +27,10 @@ export type HashRoute =
   | { page: "film-author"; projectId: string }
   | { page: "film-studio"; projectId: string };
 
+function sessionPath(sessionId?:string):string {
+  return sessionId ? "/session/"+encodeURIComponent(sessionId) : "";
+}
+
 function parseHash(hash: string): HashRoute {
   const path = hash.replace(/^#\/?/, "");
 
@@ -42,11 +46,12 @@ function parseHash(hash: string): HashRoute {
 
   const workMatch = path.match(/^work\/([^/]+)$/);
   if (workMatch) return { page: "work", workId: decodeURIComponent(workMatch[1]) };
-  const workChatMatch = path.match(/^work-chat\/([^/]+)\/([^/]+)$/);
+  const workChatMatch = path.match(/^work-chat\/([^/]+)\/([^/]+)(?:\/session\/([^/]+))?$/);
   if (workChatMatch) return {
     page: "work-chat",
     workId: decodeURIComponent(workChatMatch[1]),
     profileId: decodeURIComponent(workChatMatch[2]),
+    ...(workChatMatch[3]?{sessionId:decodeURIComponent(workChatMatch[3])}:{}),
   };
 
   const serviceMatch = path.match(/^services\/([^/]+)$/);
@@ -55,8 +60,8 @@ function parseHash(hash: string): HashRoute {
   const bookSettingsMatch = path.match(/^book\/([^/]+)\/settings$/);
   if (bookSettingsMatch) return { page: "book-settings", bookId: decodeURIComponent(bookSettingsMatch[1]) };
 
-  const bookMatch = path.match(/^book\/([^/]+)$/);
-  if (bookMatch) return { page: "book", bookId: decodeURIComponent(bookMatch[1]) };
+  const bookMatch = path.match(/^book\/([^/]+)(?:\/session\/([^/]+))?$/);
+  if (bookMatch) return { page: "book", bookId: decodeURIComponent(bookMatch[1]), ...(bookMatch[2]?{sessionId:decodeURIComponent(bookMatch[2])}:{}) };
 
   const playMatch = path.match(/^play\/([^/]+)$/);
   if (playMatch) return { page: "play", projectId: decodeURIComponent(playMatch[1]) };
@@ -80,11 +85,11 @@ function routeToHash(route: HashRoute): string {
   switch (route.page) {
     case "dashboard": return "#/";
     case "chat": return "#/chat";
-    case "book": return `#/book/${encodeURIComponent(route.bookId)}`;
+    case "book": return `#/book/${encodeURIComponent(route.bookId)}` + sessionPath(route.sessionId);
     case "book-settings": return `#/book/${encodeURIComponent(route.bookId)}/settings`;
     case "book-create": return "#/book/new";
     case "work": return `#/work/${encodeURIComponent(route.workId)}`;
-    case "work-chat": return `#/work-chat/${encodeURIComponent(route.workId)}/${encodeURIComponent(route.profileId)}`;
+    case "work-chat": return `#/work-chat/${encodeURIComponent(route.workId)}/${encodeURIComponent(route.profileId)}` + sessionPath(route.sessionId);
     case "services": return "#/services";
     case "project-settings": return "#/settings";
     case "translation": return "#/translation";

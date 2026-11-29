@@ -34,6 +34,12 @@ export function applyRuntimeStateDelta(params: {
   const delta = RuntimeStateDeltaSchema.parse(params.delta);
   const allowReapply = params.allowReapply ?? false;
 
+  if (delta.chapter > snapshot.manifest.lastAppliedChapter + 1) {
+    throw Object.assign(new Error("The previous chapter has no applied state projection."), {
+      code: "STATE_PROJECTION_GAP", lastAppliedChapter: snapshot.manifest.lastAppliedChapter, requestedChapter: delta.chapter,
+      firstPendingChapter: snapshot.manifest.lastAppliedChapter + 1,
+    });
+  }
   if (allowReapply ? delta.chapter < snapshot.manifest.lastAppliedChapter : delta.chapter <= snapshot.manifest.lastAppliedChapter) {
     throw new Error(`delta chapter ${delta.chapter} goes backwards`);
   }

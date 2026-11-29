@@ -1,20 +1,23 @@
-import {authorTextScopeContract,authorEditPermission} from './author-edit-scope.js';
+import {authorTextScopeContract,authorEditPermission,type RetainedLineOperation} from './author-edit-scope.js';
 import {SourceLocatorAgent} from './source-locator.js';
+import type {RevisionPassage} from './revision-evidence.js';
 import {createStoryIntervalTool} from './story-interval.js';
+import {createReviewQuoteTool} from './review-quote.js';
 import {createReviewCalculationTool} from './review-calculation.js';
 import {currentExecutionAuthorRequest,currentExecutionBaselineWork,currentExecutionWork} from '../harness/execution-evidence.js';
-import {resolveAuthorTextPermission} from '../harness/author-text-permission.js';
+import {resolveAuthorTextPermission,narrowAuthorTextPermission,type AuthorScopeStep} from '../harness/author-text-permission.js';
 import {readArtifactRevision} from '../harness/artifact-reader.js';
-import { BaseAgent } from "./base.js";
+import { BaseAgent, type AgentContext } from "./base.js";
 import type { LengthSpec } from "../models/length-governance.js";
 import type { Observation } from "../models/observation.js";
 import type { ContextPackage } from "../models/input-governance.js";
 import { countChapterLength, assertChapterLength } from "../utils/length-metrics.js";
 import { Type } from '@sinclair/typebox';
 import { numberReviewSource } from '../models/observation.js';
-import {textRangeEditContract,textSelectionEditContract,TextEditRangeSchema} from '../utils/text-range-edits.js';
+import {textRangeEditContract,textSelectionEditContract,TextEditRangeSchema,type TextEditRange} from '../utils/text-range-edits.js';
 import { ChapterRewriteToolSchema } from "./reviser-tool.js";
 import {chapterDocumentBody} from '../utils/chapter-document.js';
+import {sourceLineBodies,splitSourceLines} from '../utils/source-text.js';
 import { renderNarrativeSelectedContext } from "../utils/narrative-control.js";
 
 export type ReviseMode = "polish" | "rewrite" | "rework" | "anti-detect" | "spot-fix";
@@ -23,6 +26,7 @@ export const DEFAULT_REVISE_MODE: ReviseMode = "rewrite";
 
 export interface ReviseOutput {
   readonly revisedContent: string;
+  readonly retainedOperation?:RetainedLineOperation;
   readonly wordCount: number;
   readonly editPermission?: ReturnType<typeof authorEditPermission>;
   readonly tokenUsage?: {
@@ -48,6 +52,8 @@ export class ReviserAgent extends BaseAgent {
       readonly language: "zh" | "en";
       readonly chapterTitle?:string;
       readonly instruction?:string;
+      readonly revisionPlan?: { readonly sharedDecisions: string; readonly chapterInstruction?: string; readonly targetLines?: readonly TextEditRange[] };
+      readonly reviewedLines?:{reader:AgentContext;evidence:readonly RevisionPassage[];instruction:string};
       readonly targetText?:string;
       readonly candidateText?:string;
       /** Host-resolved immutable source for a chapter stored inside another artifact. */
@@ -63,7 +69,13 @@ export class ReviserAgent extends BaseAgent {
   ): Promise<ReviseOutput> {
     if (!options) throw new Error("Reviser requires governed context and language.");
     const body=(content:string)=>options.chapterTitle===undefined?content:chapterDocumentBody(content,chapterNumber,options.chapterTitle,options.language);
-    chapterContent=body(chapterContent);
+    const originalInput=chapterContent;
+    const normalizedBody=body(chapterContent);
+    const wrapperLines=splitSourceLines(chapterContent.slice(0,chapterContent.length-normalizedBody.length)).length;
+    const plannedRanges=options.revisionPlan?.targetLines?.map(({startLine,endLine})=>({
+      startLine:startLine-wrapperLines,endLine:endLine-wrapperLines,
+    }));
+    chapterContent=normalizedBody;
     const isEnglish = options.language === "en";
     const reviewObservations = observations.length > 0
       ? observations.map((issue) => [
@@ -89,16 +101,37 @@ export class ReviserAgent extends BaseAgent {
     const predatesRequest=baseline===undefined||Boolean(originalArtifact);
     let authorized:ReturnType<typeof authorTextScopeContract>|undefined;
     let scopeSource=chapterContent;
+    let operationBound=false;
     if(authorRequest&&(options.authorSource||predatesRequest)){
-      const select=(source:string,request:string)=>new SourceLocatorAgent(this.ctx).select(source,request,{kind:'chapter',chapterNumber,title:options.chapterTitle});
+      const select=(source:string,request:string,step?:AuthorScopeStep)=>new SourceLocatorAgent(this.ctx).select(source,request,{kind:'chapter',chapterNumber,title:options.chapterTitle},step);
       if(options.authorSource){
         scopeSource=body(options.authorSource.content);
-        authorized=await resolveAuthorTextPermission({projectRoot:this.ctx.projectRoot,...options.authorSource,
-          originalContent:scopeSource,currentContent:chapterContent,authorRequest,selectorVersion:7,select});
+        const check=options.reviewedLines;
+        // Source line numbers may be used directly only on the edition in which they were planned.
+        const subset=check && plannedRanges && scopeSource===chapterContent ? {
+          lines:plannedRanges.map(r=>r.startLine),instruction:check.instruction,evidence:check.evidence,
+        } : undefined;
+        const permission=await resolveAuthorTextPermission({projectRoot:this.ctx.projectRoot,...options.authorSource,
+          originalContent:scopeSource,currentContent:chapterContent,authorRequest,selectorVersion:8,select,
+          operation:subset && check ? {key:JSON.stringify({v:1,chapterNumber,model:check.reader.model,subset}),
+            select:()=>new SourceLocatorAgent(check.reader).selectReviewedLines(scopeSource,authorRequest,{kind:'chapter',chapterNumber,title:options.chapterTitle},subset)} : undefined});
+        if("kind" in permission){
+          const sourceLines=sourceLineBodies(scopeSource);
+          if(!subset || permission.decisions.length!==subset.lines.length || permission.decisions.some((item,i)=>
+            item.line!==subset.lines[i] || sourceLines[item.line-1]!==item.sourceText ||
+            !authorRequest.includes(item.authorWords) || !subset.instruction.includes(item.instructionWords))){
+            throw Object.assign(new Error('The retained-line receipt does not match this operation and source.'),{code:'AUTHOR_SCOPE_RECORD_INVALID'});
+          }
+          if(options.candidateText!==undefined && options.candidateText!==originalInput)throw Object.assign(
+            new Error('An unfinished edit differs from the source the reviewed instruction retains. Replan against that candidate.'),{code:'ARTIFACT_EDIT_CANDIDATE_CONFLICT'});
+          return {revisedContent:originalInput,retainedOperation:permission,
+            wordCount:countChapterLength(normalizedBody,options.lengthSpec?.countingMode??(isEnglish?'en_words':'zh_chars'))};
+        }
+        authorized=permission;operationBound=permission.operationBound;
       }else if(originalArtifact?.currentRevisionId&&baseline){
         const original=await readArtifactRevision({projectRoot:this.ctx.projectRoot,workId:baseline.id,artifactId:originalArtifact.id,revisionId:originalArtifact.currentRevisionId});
         scopeSource=body(original.bytes.toString('utf8'));
-        authorized=await resolveAuthorTextPermission({projectRoot:this.ctx.projectRoot,workId:baseline.id,artifactId:originalArtifact.id,revisionId:original.revision.id,originalContent:scopeSource,currentContent:chapterContent,authorRequest,selectorVersion:7,select});
+        authorized=await resolveAuthorTextPermission({projectRoot:this.ctx.projectRoot,workId:baseline.id,artifactId:originalArtifact.id,revisionId:original.revision.id,originalContent:scopeSource,currentContent:chapterContent,authorRequest,selectorVersion:8,select});
       }else authorized=authorTextScopeContract(chapterContent,await select(chapterContent,authorRequest));
     }
     const scopedAuthorRequest = authorRequest && authorized
@@ -107,6 +140,10 @@ export class ReviserAgent extends BaseAgent {
     const userPrompt = scopedAuthorRequest ? JSON.stringify({
       instruction: scopedAuthorRequest,
       chapterNumber,
+      ...(options.revisionPlan ? { revisionPlan: {
+        ...options.revisionPlan,
+        application: "Keep the same shared facts across the selected passages. Apply only changes supported by the author request, within the supplied editable text.",
+      } } : {}),
       // A localized edit executes the original request directly. A second
       // creative plan can substitute a different subject within the same bytes.
       ...(options.instruction?.trim() && !('startOffset' in authorized!.ranges[0]!) ? {revisionGuidance: {
@@ -132,7 +169,7 @@ export class ReviserAgent extends BaseAgent {
     if(options.candidateText)messages.push({role:'user',content:JSON.stringify({unfinishedCandidate:body(options.candidateText),instruction:'Continue improving this unfinished candidate toward the original request. The original chapter remains authoritative for facts and protected text. Return only the requested replacement fields or complete revision; do not restart from the original when this candidate already addresses part of the task.'})});
     const outputBudget = Math.min(this.ctx.client.defaults.maxTokens, Math.max(8192, Math.ceil((options.lengthSpec?.target ?? chapterContent.length) * 4) + 8192));
     const output = authorized || mode === "spot-fix" || options.targetText!==undefined
-      ? await this.submitSpotFix(messages, chapterContent, outputBudget, options.lengthSpec,options.targetText,options.onCandidate,authorized)
+      ? await this.submitSpotFix(messages, chapterContent, outputBudget, options.lengthSpec,options.targetText??(operationBound?undefined:plannedRanges),options.onCandidate,authorized,mode==='spot-fix')
       : await this.submitRewrite(messages, outputBudget, options.lengthSpec,body,options.onCandidate);
     const wordCount = options.lengthSpec
       ? countChapterLength(output.revisedContent, options.lengthSpec.countingMode)
@@ -146,23 +183,31 @@ export class ReviserAgent extends BaseAgent {
     originalChapter: string,
     maxTokens: number,
     lengthSpec?: LengthSpec,
-    targetText?:string,
+    targetText?:string|readonly TextEditRange[],
     onCandidate?: (content: string) => Promise<void>,
     authorized?:ReturnType<typeof authorTextScopeContract>,
+    selectOperationRanges=false,
   ): Promise<ReviseOutput> {
     let planUsage={promptTokens:0,completionTokens:0,totalTokens:0};
     let contract:ReturnType<typeof textRangeEditContract>|ReturnType<typeof textSelectionEditContract>|ReturnType<typeof authorTextScopeContract>;
-    if(authorized)contract=authorized;
-    else if(targetText!==undefined)contract=textSelectionEditContract(originalChapter,targetText);
+    // Whole-chapter permission is an upper bound, not an instruction to
+    // regenerate it. A local operation chooses the text it actually needs.
+    if (targetText !== undefined) {
+      contract = authorized
+        ? narrowAuthorTextPermission(originalChapter, authorized, targetText,undefined,typeof targetText!=="string")
+        : typeof targetText==="string" ? textSelectionEditContract(originalChapter,targetText) : textRangeEditContract(originalChapter,targetText);
+    } else if (authorized && (!selectOperationRanges || 'startOffset' in authorized.ranges[0]!)) {
+      contract = authorized;
+    }
     else{
     const plan=await this.submitStructured(messages,{
       name:'submit_chapter_edit_ranges',label:'Select chapter edit ranges',
       description:'Select the smallest non-overlapping inclusive source line ranges needed for the requested local changes. Do not submit prose or select unrelated passages.',
       parameters:Type.Object({ranges:Type.Array(TextEditRangeSchema,{minItems:1})},{additionalProperties:false}),
       validate:result=>{textRangeEditContract(originalChapter,result.ranges);return result;},
-    },{maxTokens:Math.min(maxTokens,4096)});
+    },{maxTokens:Math.min(maxTokens,4096),professionalGuidance:false});
     planUsage=plan.usage;
-    contract=textRangeEditContract(originalChapter,plan.result.ranges);
+    contract=authorized?narrowAuthorTextPermission(originalChapter,authorized,plan.result.ranges):textRangeEditContract(originalChapter,plan.result.ranges);
     }
     const fixedContent=contract.apply(Object.fromEntries(Object.keys(contract.parameters.properties).map(field=>[field, ''])));
     const fixedLength=lengthSpec?countChapterLength(fixedContent,lengthSpec.countingMode):undefined;
@@ -174,17 +219,18 @@ export class ReviserAgent extends BaseAgent {
     }:undefined;
     if(replacementBudget?.maximum!==undefined&&replacementBudget.maximum<0)throw Object.assign(new Error('The protected text alone exceeds the chapter maximum. These edit ranges cannot satisfy both scope and length constraints.'),{code:'CHAPTER_EDIT_SCOPE_CONFLICT',replacementBudget});
     const replacementFields=Object.keys(contract.parameters.properties);
+    const editableRanges = contract.ranges.map((range, index) => ({field: replacementFields[index], ...range}));
     const fieldLengths=(replacements:Record<string,string>)=>lengthSpec
       ? replacementFields.map((field,index)=>({field,
           originalCount:countChapterLength(contract.ranges[index]!.content,lengthSpec.countingMode),
           submittedCount:countChapterLength(replacements[field]!,lengthSpec.countingMode)}))
       : undefined;
-    const { result, usage } = await this.submitStructured([...messages,{role:'user',content:JSON.stringify({editableRanges:contract.ranges,replacementBudget,instruction:'Submit only replacement text in each named field. These selections identify the original authorized source, even if the current revision split a selection into multiple paragraphs. Continue improving the current prose within that same permission. The replacement budget is shared by all fields, not per field. Allocate it across the selections before writing. Rephrase redundant wording to make room for the requested change while preserving established facts. For non-whitespace-characters, punctuation, Latin letters and digits also count; only whitespace is excluded. Keep the original trailing newline when present. Preserve all source bytes outside the selected ranges.'})}], {
+    const { result, usage } = await this.submitStructured([...messages,{role:'user',content:JSON.stringify({editableRanges,replacementBudget,instruction:'Submit only replacement text in each named field. Read protectedPrefix, your proposed replacement and protectedSuffix together as one sentence. Keep the wording and punctuation supplied by either neighbor in that neighbor. These selections identify the original authorized source, even if the current revision split a selection into multiple paragraphs. Continue improving the current prose within that same permission. The replacement budget is shared by all fields, not per field. Allocate it across the selections before writing. Rephrase redundant wording to make room for the requested change while preserving established facts. For non-whitespace-characters, punctuation, Latin letters and digits also count; only whitespace is excluded. Keep the original trailing newline when present. Preserve all source bytes outside the selected ranges.'})}], {
       name: "submit_chapter_range_replacements",
       label: "Submit chapter range replacements",
       description: "Submit replacement prose only within the author-authorized source selections, using their named fields.",
       parameters: contract.parameters,
-      supportingTools:[createStoryIntervalTool(),createReviewCalculationTool()],
+      supportingTools:[createStoryIntervalTool(),createReviewCalculationTool(),createReviewQuoteTool(new Map([["chapter",originalChapter]]))],
       validate: async result => {
         const candidate=contract.apply(result);
         await onCandidate?.(candidate);
@@ -201,7 +247,7 @@ export class ReviserAgent extends BaseAgent {
         }
         return result;
       },
-    }, {maxTokens,professionalGuidance:!(authorized&&'startOffset' in authorized.ranges[0]!)});
+    }, {maxTokens,professionalGuidance:!('startOffset' in contract.ranges[0]!)});
     const revisedContent = contract.apply(result);
     return {
       revisedContent,

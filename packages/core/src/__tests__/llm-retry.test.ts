@@ -31,6 +31,7 @@ describe("isTransientLLMHttpError", () => {
 
   it("does NOT retry permanent failures", () => {
     expect(isTransientLLMHttpError(new Error("401 Unauthorized"))).toBe(false);
+    expect(isTransientLLMHttpError(new Error("401 Unauthorized (request id: 503)"))).toBe(false);
     expect(isTransientLLMHttpError(new Error("403 Forbidden"))).toBe(false);
     expect(isTransientLLMHttpError(new Error("400 Bad Request"))).toBe(false);
     expect(isTransientLLMHttpError(new Error("some ordinary validation error"))).toBe(false);

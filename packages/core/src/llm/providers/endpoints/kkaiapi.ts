@@ -19,6 +19,7 @@ export const KKAIAPI: InkosEndpoint = {
   baseUrl: "https://api.kkaiapi.com/v1",
   modelsBaseUrl: "https://api.kkaiapi.com/v1",
   checkModel: "deepseek-v4-flash",
+  requiredToolChoiceModels: ["DeepSeek-V4-Pro-0813", "deepseek-v4.1-flash"],
   temperatureRange: [0, 2],
   defaultTemperature: 0.9,
   writingTemperature: 1.2,

@@ -7,7 +7,7 @@ import { loadStoryGraph, storyGraphPath } from "../interactive-film/graph-store.
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { validateStoryGraph } from "../interactive-film/validation.js";
-import { buildFilmAuthoringContext } from "../interactive-film/film-context.js";
+import { buildFilmAuthoringContext, nodeAuthoringInputs } from "../interactive-film/film-context.js";
 import {
   buildWorldAnchorDelta,
   buildAddVariableDelta,
@@ -17,7 +17,7 @@ import {
   buildRemoveNodeDelta,
 } from "../interactive-film/authoring-tools.js";
 import { StoryNodeSchema,StoryGraphSchema, type StoryNode } from "../interactive-film/graph-schema.js";
-import { StoryNodeContentToolSchema, StoryNodeRevisionToolSchema, StoryNodeToolSchema, StoryStructureToolSchema, ChoiceToolSchema } from "../interactive-film/tool-schemas.js";
+import { StoryNodeContentToolSchema, StoryNodeToolSchema, StoryStructureToolSchema, ChoiceToolSchema } from "../interactive-film/tool-schemas.js";
 import { generateNodeImage, defaultNodeImageDeps, type NodeImageDeps } from "../interactive-film/node-image.js";
 import { prepareWorkerMessages } from "../agents/base.js";
 import type { ActivatedSkillGuidance } from "./skill-tool.js";
@@ -164,6 +164,9 @@ export function createUpsertCharactersTool(projectRoot: string, projectId: strin
 // LLM-backed fill_node / revise_node
 // ---------------------------------------------------------------------------
 
+const editableSceneFields = ["title", "sceneDesc", "dialogue", "imageSlot", "act", "position"] as const;
+type EditableSceneField = typeof editableSceneFields[number];
+
 export interface FilmLLMDeps {
   readonly submitNode: (
     system: string,
@@ -171,7 +174,7 @@ export interface FilmLLMDeps {
     nodeId: string,
     signal?: AbortSignal,
     currentNode?: StoryNode,
-    fields?: ReadonlyArray<"title" | "sceneDesc" | "dialogue">,
+    fields?: ReadonlyArray<EditableSceneField>,
   ) => Promise<StoryNode>;
   readonly submitStructure: (
     system: string,
@@ -193,9 +196,9 @@ function defaultSubmitNode(
     ], 4000, "film-node"), {
       name: currentNode ? "submit_story_node_revision" : "submit_story_node",
       label: currentNode ? "Submit node prose revision" : "Submit Story Node",
-      description: currentNode ? "Submit only the selected prose fields. The host preserves every other node field."
+      description: currentNode ? "Submit only the selected scene fields. The existing node type, choices and their effects are fixed inputs."
         : "Submit the complete scene, dialogue, choices, and image direction for the requested node. The host owns the node id.",
-      parameters: currentNode ? Type.Pick(StoryNodeRevisionToolSchema, fields ?? ["sceneDesc", "dialogue"]) : StoryNodeContentToolSchema,
+      parameters: currentNode ? Type.Pick(StoryNodeContentToolSchema, fields ?? ["sceneDesc", "dialogue"]) : StoryNodeContentToolSchema,
     }, {  maxTokens: 4000, signal });
     return StoryNodeSchema.parse({ ...currentNode, ...submitted, id: nodeId });
   };
@@ -244,7 +247,11 @@ function nodeSystemPrompt(language: FilmAuthoringLanguage, revision = false): st
   const rendering = language === 'en'
     ? 'The player renders sceneDesc and condition-matching dialogue on entry, before a choice is made. Outgoing choice effects apply only after that choice; the destination node then renders with the resulting state. sceneDesc is unconditional. Node prose is player-facing; conditions belong in dialogue[].condition.'
     : '播放器进入节点后先显示 sceneDesc 和符合 condition 的对白，随后才让玩家选择。选项 effects 仅在点击该选项后生效，目标节点使用生效后的状态显示。sceneDesc 无条件显示。节点正文面向玩家，状态条件写在 dialogue[].condition 中。';
-  return `${operation}\n${rendering}`;
+  if (!revision) return `${operation}\n${rendering}`;
+  const transitions = language === "en"
+    ? "fixedTransitions contains the actual player choices. Suggested choices in the writing direction cannot replace them. Use compatible scene beats, show what the player can act on before each outgoing choice, and make the arrival follow from the actions on the incoming choices. Work within the selected fields."
+    : "fixedTransitions 是玩家实际可点击的选项。写作方向里另拟的选项不能替换它们。保留相容的情节，在玩家选择前写清可采取行动的对象；进入本场时承接来路上玩家已经做出的行动。只在本次可改字段中完成。";
+  return `${operation}\n${rendering}\n${transitions}`;
 }
 
 function graphUpdatedDetails(rev: number, extra: Record<string, unknown> = {}) {
@@ -269,14 +276,19 @@ export function createFillNodeTool(
     async execute(_id, params: Static<typeof FillNodeParams>, signal) {
       const graph = await loadStoryGraph(projectRoot, projectId);
       const context = graph ? JSON.parse(buildFilmAuthoringContext(graph)) : null;
-      const systemPrompt = nodeSystemPrompt(language);
-      const userPrompt = JSON.stringify({context, targetNodeId: params.nodeId, instruction: params.instruction});
-      const node = await deps.submitNode(systemPrompt, userPrompt, params.nodeId, signal);
-      const existing=graph?.nodes.find(n=>n.id===params.nodeId);
+      const source = nodeAuthoringInputs(graph, params.nodeId);
+      const existing = source.node;
+      const systemPrompt = nodeSystemPrompt(language, Boolean(existing));
+      const userPrompt = JSON.stringify({context, targetNodeId: params.nodeId, instruction: params.instruction,
+        ...(existing ? {fields: editableSceneFields, fixedTransitions: {incoming: source.incomingChoices, outgoing: existing.choices}} : {})});
+      const node = existing
+        ? await deps.submitNode(systemPrompt, userPrompt, params.nodeId, signal, existing, editableSceneFields)
+        : await deps.submitNode(systemPrompt, userPrompt, params.nodeId, signal);
       const filled=existing?{...node,id:existing.id,type:existing.type,choices:existing.choices}:node;
       const { graph: persisted, rev } = await applyGraphDelta({
         projectRoot,
         projectId,
+        expectedNode: source,
         delta: { nodes: { upsert: [filled], remove: [] }, notes: [] },
         phase: "workshop",
       });
@@ -303,10 +315,12 @@ export function createReviseNodeTool(
     async execute(_id, params: Static<typeof ReviseNodeParams>, signal) {
       const graph = await loadStoryGraph(projectRoot, projectId);
       const context = graph ? JSON.parse(buildFilmAuthoringContext(graph)) : null;
-      const current = graph?.nodes.find((n) => n.id === params.nodeId);
-      const systemPrompt = nodeSystemPrompt(language, true);
-      const userPrompt = JSON.stringify({context, targetNodeId: params.nodeId, fields: params.fields, instruction: params.instruction});
+      const source = nodeAuthoringInputs(graph, params.nodeId);
+      const current = source.node;
       if(!current)throw Object.assign(new Error('Select an existing node'),{code:'NODE_NOT_FOUND'});
+      const systemPrompt = nodeSystemPrompt(language, true);
+      const userPrompt = JSON.stringify({context, targetNodeId: params.nodeId, fields: params.fields, instruction: params.instruction,
+        fixedTransitions: {incoming: source.incomingChoices, outgoing: current.choices}});
       const generated = await deps.submitNode(systemPrompt, userPrompt, params.nodeId, signal, current, params.fields);
       const node={...current,
         ...(params.fields.includes("title") ? {title:generated.title} : {}),
@@ -316,6 +330,7 @@ export function createReviseNodeTool(
       const { graph: persisted, rev } = await applyGraphDelta({
         projectRoot,
         projectId,
+        expectedNode: source,
         delta: { nodes: { upsert: [node], remove: [] }, notes: [] },
         phase: "workshop",
       });
@@ -451,12 +466,13 @@ export function createConnectChoiceTool(
       const nodeId=params.nodeId??proposed?.id;
       if(!nodeId)throw Object.assign(new Error('Supply nodeId with choices, or a full node'),{code:'NODE_REF_REQUIRED'});
       if(proposed&&params.nodeId&&proposed.id!==params.nodeId)throw Object.assign(new Error('Node references disagree'),{code:'NODE_REF_MISMATCH'});
-      const current=(await loadStoryGraph(projectRoot,projectId))?.nodes.find(node=>node.id===nodeId);
+      const source = nodeAuthoringInputs(await loadStoryGraph(projectRoot, projectId), nodeId);
+      const current = source.node;
       const suppliedChoices=params.choices??(params.node && typeof params.node==='object' && 'choices' in params.node ? proposed?.choices : undefined);
       if(current&&!suppliedChoices)throw Object.assign(new Error('Supply the updated choices'),{code:'CHOICES_REQUIRED'});
       const node=current?{...current,choices:suppliedChoices!}:proposed;
       if(!node)throw Object.assign(new Error('Node not found'),{code:'NODE_NOT_FOUND'});
-      const { rev } = await applyGraphDelta({ projectRoot, projectId, delta: buildConnectChoiceDelta(node) });
+      const { rev } = await applyGraphDelta({ projectRoot, projectId, delta: buildConnectChoiceDelta(node), expectedNode: source });
       return textResult(`Choices updated on node ${node.id} (rev ${rev}).`, { kind: "graph_updated", rev });
     },
   };

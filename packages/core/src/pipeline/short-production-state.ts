@@ -1,3 +1,4 @@
+import {ReviewQuestionProgressSchema} from '../agents/review-question-groups.js';
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -11,7 +12,9 @@ export const ShortStageSchema = z.object({
   inputHash: z.string(),
   requestHash: z.string().optional(),
   reviewHash:z.string().optional(),
+  savedGeneration: z.object({generationId:z.string(),artifactId:z.string(),revisionId:z.string(),manuscriptRevisionId:z.string()}).strict().optional(),
   reviewedArtifact:z.object({artifactId:z.string(),revisionId:z.string()}).strict().optional(),
+  retainedCover:z.object({workId:z.string(),artifactId:z.string(),revisionId:z.string(),checksum:z.string()}).strict().optional(),
   reviewedReference:z.object({workId:z.string(),artifactId:z.string(),revisionId:z.string(),checksum:z.string()}).strict().optional(),
   comparison: z.object({
     scope: z.enum(["episode_start", "parent_revision"]),
@@ -21,6 +24,7 @@ export const ShortStageSchema = z.object({
   updatedAt: z.string(),
   observations: z.array(ObservationSchema),
   error: z.string().optional(),
+  errorCode: z.string().optional(),
 }).strict();
 export const ShortProductionStateSchema = z.object({
   version: z.literal(2),
@@ -38,6 +42,7 @@ export const ShortProductionStateSchema = z.object({
   }).optional(),
   revisionRequest: z.string().optional(),
   reviewScope: z.string().optional(),
+  reviewQuestionProgress:z.object({key:z.string(),groups:ReviewQuestionProgressSchema}).strict().optional(),
   delivery: z.object({
     status:z.enum(['checks_passed','needs_revision','unverified']),inputHash:z.string(),observations:z.array(ObservationSchema),
     measurements:z.object({

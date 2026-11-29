@@ -1,3 +1,4 @@
+import {applyGraphDelta} from "../interactive-film/authoring-store.js";
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -95,7 +96,7 @@ describe("revise_node tool (stubbed LLM)", () => {
     ]});await saveStoryGraph(root,'p',graph);
     const requests:any[]=[];
     const replacement={sceneDesc:'The relay cabinet is closed.',dialogue:[{speaker:'Operator',text:'The relay is powered.',emotion:'calm',condition:{var:'power',op:'==',value:true}}]};
-    const server=createServer(async(req,res)=>{const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));requests.push(body);const name=body.tools[0].function.name;const selected=JSON.parse(body.messages.find((m:any)=>m.role==='user').content).fields as Array<keyof typeof replacement>;const result=Object.fromEntries(selected.map(field=>[field,replacement[field]]));res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'edit',type:'function',function:{name,arguments:JSON.stringify(result)}}]}}]}));});
+    const server=createServer(async(req,res)=>{const chunks:Buffer[]=[];for await(const chunk of req)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));requests.push(body);const name=body.tools[0].function.name;const selected=JSON.parse(body.messages.find((m:any)=>m.role==='user').content).fields as Array<keyof typeof replacement>;const available={title:'Relay at dawn',act:'One',...replacement};const result=Object.fromEntries(selected.filter(field=>Object.hasOwn(available,field)).map(field=>[field,available[field]]));res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{tool_calls:[{id:'edit',type:'function',function:{name,arguments:JSON.stringify(result)}}]}}]}));});
     server.listen(0,'127.0.0.1');await once(server,'listening');
     try{
       const client=createLLMClient({service:'custom',provider:'openai',configSource:'studio',model:'fixture',apiKey:'fixture',baseUrl:`http://127.0.0.1:${(server.address() as {port:number}).port}/v1`,apiFormat:'chat',stream:false,temperature:0,thinkingBudget:0});
@@ -115,6 +116,24 @@ describe("revise_node tool (stubbed LLM)", () => {
       expect(requests[1].tools[0].function.parameters.required).toEqual(['sceneDesc']);
       expect(requests[1].tools[0].function.parameters.properties).not.toHaveProperty('dialogue');
       expect(await loadStoryGraph(root,'p')).toEqual({...graph,nodes:graph.nodes.map(n=>n.id==='n1'?{...n,...replacement}:n)});
+      const fill=createFillNodeTool(root,'p',filmLLMDepsFromClient(client,'fixture'),'en');
+      await fill.execute('fill',{nodeId:'n1',instruction:'Fill the scene at dawn.'});
+      const properties=requests[2].tools[0].function.parameters.properties;
+      expect(Object.keys(properties).sort()).toEqual(['act','dialogue','imageSlot','position','sceneDesc','title']);
+      const actual=JSON.parse(requests[2].messages.find((m:any)=>m.role==='user').content);
+      const previous=graph.nodes.find(n=>n.id==='s')!,target=graph.nodes.find(n=>n.id==='n1')!;
+      expect(actual.fixedTransitions).toEqual({incoming:[{sourceNodeId:previous.id,choice:previous.choices[0]}],outgoing:target.choices});
+      const filled=(await loadStoryGraph(root,'p'))!.nodes.find(n=>n.id==='n1')!;
+      expect(filled).toEqual({...target,...replacement,title:'Relay at dawn'});
+      const rewired={...previous,choices:[]};
+      const concurrent=createFillNodeTool(root,'p',filmDeps({submitNode:async()=>{
+        await applyGraphDelta({projectRoot:root,projectId:'p',delta:{nodes:{upsert:[rewired],remove:[]},notes:[]}});
+        return {...filled,sceneDesc:'Written for the previous entrance.'};
+      }}),'en');
+      await expect(concurrent.execute('stale',{nodeId:'n1',instruction:'Fill the scene again.'})).rejects.toMatchObject({code:'FILM_NODE_SOURCE_CHANGED',nodeId:'n1'});
+      const current=(await loadStoryGraph(root,'p'))!;
+      expect(current.nodes.find(n=>n.id==='s')).toEqual(rewired);
+      expect(current.nodes.find(n=>n.id==='n1')).toEqual(filled);
     }finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
   },20000);
 });

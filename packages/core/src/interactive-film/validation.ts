@@ -1,5 +1,5 @@
 import type { StoryGraph, StoryNode } from "./graph-schema.js";
-import { enumerateRuntimePaths } from "./paths.js";
+import { enumerateRuntimePaths, exploreRuntimeStates, observeSharedChoiceOutcomes } from "./paths.js";
 
 export interface ValidationIssue {
   readonly code: "DEAD_END" | "BROKEN_LINK" | "UNREACHABLE" | "NO_PATH_TO_ENDING" | "VARIABLE_UNWRITTEN" | "VARIABLE_UNUSED" | "VARIABLE_TYPE_MISMATCH" | "IMAGE_MISSING" | "GATED_UNREACHABLE" | "ENDING_UNREACHABLE" | "ILLUSORY_BRANCH" | "ISOLATED_NODE" | "ENCODED_DISPLAY_TEXT";
@@ -159,7 +159,7 @@ export function assertDisplayText(graph: StoryGraph): void {
   if(issues.length)throw Object.assign(new Error(JSON.stringify({code:'ENCODED_DISPLAY_TEXT',issues})),{code:'ENCODED_DISPLAY_TEXT',issues});
 }
 
-export function reviewStoryGraph(graph: StoryGraph): ValidationReport {
+export function reviewStoryGraph(graph: StoryGraph): ValidationReport & { sharedChoiceOutcomes: ReturnType<typeof observeSharedChoiceOutcomes> } {
   const issues: ValidationIssue[] = [...validateStoryGraph(graph).issues];
 
   const reads = new Set<string>();
@@ -259,23 +259,17 @@ export function reviewStoryGraph(graph: StoryGraph): ValidationReport {
     }
   }
 
-  // ILLUSORY_BRANCH: a branch where all choices share the same target and have no effects
-  for (const node of graph.nodes) {
-    if (node.choices.length >= 2) {
-      const targets = new Set(node.choices.map((c) => c.targetNodeId));
-      const allNoEffect = node.choices.every((c) => (c.effects?.length ?? 0) === 0);
-      if (targets.size === 1 && allNoEffect) {
-        issues.push({
-          code: "ILLUSORY_BRANCH",
-          level: "info",
-          message: `节点「${node.title || node.id}」的所有选项都通向同一个节点且没有不同效果——这是个假分支`,
-          nodeIds: [node.id],
-        });
-      }
-    }
+  const sharedChoiceOutcomes = observeSharedChoiceOutcomes(graph, exploreRuntimeStates(graph));
+  for (const group of sharedChoiceOutcomes.groups) {
+    issues.push({
+      code: "ILLUSORY_BRANCH",
+      level: "info",
+      message: `节点「${group.nodeId}」的选项 ${group.choiceIds.join("、")} 在已观察的状态下进入「${group.targetNodeId}」，到场时的变量相同。请对读这些按钮承诺的行动和实际场景。`,
+      nodeIds: [group.nodeId],
+    });
   }
 
-  return { ok: issues.every((i) => i.level !== "error"), issues };
+  return { ok: issues.every((i) => i.level !== "error"), issues, sharedChoiceOutcomes };
 }
 
 function computeEdgeReachable(graph: StoryGraph): Set<string> {

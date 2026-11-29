@@ -1,5 +1,6 @@
 import { Type, type Static } from "@sinclair/typebox";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
+import type {RequestDeliveryLedger} from "./request-delivery.js";
 import type { ActionResult } from "../harness/contracts.js";
 import { loadWorkManifest } from "../harness/work-store.js";
 import { readArtifactRevision } from "../harness/artifact-reader.js";
@@ -16,7 +17,7 @@ export const TurnCompletionSchema = Type.Object({
 export type TurnCompletion = Static<typeof TurnCompletionSchema>;
 
 export const TURN_COMPLETION_GUIDANCE = `## Turn completion
-The host independently identifies explicitly requested professional content reviews and exports from the original request. These requirements appear in request-delivery context after the first production action. A pre_draft_review applies to the current saved planning source and must happen before drafting; a later manuscript review is a separate requirement. Once sources exist, use bind_delivery_sources to bind every intended source to its existing step ID, including all requested chapters or companion artifacts. Keep the requirements through recovery. Structural inspection does not perform professional content review. Do not add unrequested operations.
+The host independently identifies explicitly requested professional content reviews and exports from the original request. These requirements appear in request-delivery context after the first production action. A pre_draft_review applies to the current saved planning source and must happen before drafting; a later manuscript review is a separate requirement. Once sources exist, use bind_delivery_sources to bind every intended source to its existing step ID, including all requested chapters or companion artifacts. Keep the requirements through recovery. For explicit sales-package or cover generation, bind the requested step to its output artifact. Reusing an earlier file cannot fulfill a new generation step. A playable export requires an actual playable output: use export_playable_world for a saved interactive world or an HTML interactive film export. Structural inspection does not perform professional content review. Do not add unrequested operations.
 Use finish_turn to return the final response after answering the request, delivering its requested actions, or identifying a concrete blocker or necessary user decision.
 Announcing planned work is not completion. When work remains possible, call the relevant execution tool and continue from saved results.
 Professional review findings are evidence to assess against the author request and source, not commands to rewrite until every opinion disappears. Address supported defects within the requested scope and report genuine remaining findings or uncertainty. Completing requested operations does not certify literary quality or market readiness. Do not claim a clean review when findings remain.
@@ -206,6 +207,7 @@ export class TurnArtifactDeliveries {
 export function createTurnCompletionTool(options: {
   readonly state: () => { readonly activeActions: number; readonly hasDelivery: boolean; readonly deliveryFailed: boolean };
   readonly complete: (result: TurnCompletion) => void;
+  readonly checkPartialExports?: () => ReturnType<RequestDeliveryLedger["checkPartialExports"]>;
   readonly validateDelivery?: (signal?:AbortSignal) => Promise<void>;
   readonly qualityFindings?: () => ReturnType<TurnArtifactDeliveries['qualityFindings']>;
   readonly language?: string;
@@ -224,15 +226,28 @@ export function createTurnCompletionTool(options: {
         throw Object.assign(new Error("Delivery requires successful production or artifact results. Continue unfinished work or report the concrete blocker."), { code: "TURN_DELIVERY_UNPROVEN" });
       }
       if (input.status === "delivered" || input.status === "answered" && state.hasDelivery) await options.validateDelivery?.(signal);
+      const outdatedExports = (input.status === "blocked" || input.status === "needs_input") && options.checkPartialExports
+        ? await options.checkPartialExports() : [];
       const qualityFindings=await options.qualityFindings?.()??[];
       const summaries=qualityFindings.flatMap(finding=>finding.observations.map(observation=>observation.summary));
-      const completion=summaries.length?{...input,message:[input.message,
+      const sections = [input.message];
+      if (outdatedExports.length) {
+        const lines = outdatedExports.map(({output, changed}) => {
+          const paths = changed.map(source => source.path).join(", ");
+          return options.language === "zh" ? `交付包 ${output.revisionId} 中仍是旧版的文件：${paths}。` :
+            `Archive ${output.revisionId} contains earlier revisions of ${paths}.`;
+        });
+        sections.unshift(lines.join("\n"));
+      }
+      if (summaries.length) sections.push(
         options.language==='zh'?'审稿保留意见（对应上述版本）：':'Remaining review findings for the recorded source versions:',
         summaries.map(summary=>`- ${summary}`).join('\n'),
-      ].join('\n\n')}:input;
+      );
+      const completion={...input,message:sections.join('\n\n')};
       options.complete(completion);
       return { content: [{ type: "text", text: completion.message }], details: { kind: "turn_completion", ...completion,
         ...(qualityFindings.length?{qualityFindings}:{}),
+        ...(outdatedExports.length ? {outdatedExports} : {}),
       } };
     },
   };

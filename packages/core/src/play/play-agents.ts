@@ -1,3 +1,4 @@
+import { RecordedInputs } from "../agent/recorded-inputs.js";
 import { z } from "zod";
 import { Type, type Static } from "@mariozechner/pi-ai";
 import { BaseAgent, type AgentContext } from "../agents/base.js";
@@ -154,34 +155,19 @@ const OPENING_STATE_TOOL = {
   validate: validateMutationSubmission,
 } as const;
 
-function playTurnTool(mode: "open" | "guided",choiceCount?:number,validateMutation?: (mutation:PlayMutation)=>void,turn=0) {
-  return {
-    name: "submit_play_turn",
-    label: "Submit play turn",
-    description: mode === "open"
-      ? "Submit one coherent open-world turn: interpreted action, authoritative state transition, and rendered scene."
-      : "Submit one coherent guided turn: interpreted action, authoritative state transition, rendered scene, and optional grounded choices.",
-    parameters: Type.Object({
-      action: PlayActionResultSchema,
-      mutation: PlayMutationResultSchema,
-      sceneText: Type.String({ minLength: 1 }),
-      suggestedActions: mode === "open"
-        ? Type.Array(Type.String({ minLength: 1 }), { maxItems: 0 })
-        : Type.Array(Type.String({ minLength: 1 }),{uniqueItems:true,...(choiceCount!==undefined?{minItems:choiceCount,maxItems:choiceCount}:{})}),
-    }),
-    validate: (result: {
-      readonly action: Static<typeof PlayActionResultSchema>;
-      readonly mutation: Static<typeof PlayMutationResultSchema>;
-      readonly sceneText: string;
-      readonly suggestedActions: string[];
-    }) => {
-      const mutation=validateMutationSubmission(result.mutation);
-      const transition=mutationFromStructuredResult(mutation,turn,result.action.actionKind);
-      if(!hasMutationResult(transition))throw Object.assign(new Error("Play turn state was empty; submit a concrete state transition before committing the turn."),{code:"PLAY_MUTATION_EMPTY"});
-      validateMutation?.(transition);
-      return {...result,mutation};
-    },
-  } as const;
+type WorldChanges = Static<typeof PlayMutationResultSchema>;
+
+function playTurnSubmissionSchema(mode: PlayTurnInput["mode"], choiceCount?: number) {
+  const {summary,timeAdvance,blocked,blockedReason,notes}=PlayMutationResultSchema.properties;
+  return Type.Object({
+    action: PlayActionResultSchema,
+    summary,timeAdvance,blocked,blockedReason,notes,
+    changeIds:Type.Array(Type.Integer({minimum:1}),{uniqueItems:true,description:"Select the receipt numbers for all world changes established in this scene."}),
+    sceneText: Type.String({ minLength: 1 }),
+    suggestedActions: mode === "open"
+      ? Type.Array(Type.String({minLength:1}), {maxItems:0})
+      : Type.Array(Type.String({minLength:1}), {uniqueItems:true, ...(choiceCount === undefined ? {} : {minItems:choiceCount,maxItems:choiceCount})}),
+  }, {additionalProperties:false});
 }
 
 export class PlayOpeningStateAgent extends BaseAgent {
@@ -218,20 +204,46 @@ export class PlayTurnAgent extends BaseAgent {
 
   async run(input: PlayTurnInput): Promise<PlayTurnResult> {
     const language = input.language ?? "zh";
-    const { result } = await this.submitStructured([
+    const changes = new RecordedInputs<(delta: WorldChanges) => void>();
+    const {entities,edges,expiredEdges,stateSlots,evidenceTransitions}=PlayMutationResultSchema.properties;
+    let submitted!: PlayTurnResult;
+    await this.submitStructured([
       { role: "system", content: buildTurnSystemPrompt(input.mode, language) },
       { role: "user", content: buildTurnUserPrompt(input, language) },
-    ], playTurnTool(input.mode,input.choiceCount,input.validateMutation,input.turn), {  maxTokens: 8192 });
-    const action = PlayActionIntentSchema.parse(result.action);
-    const mutation = mutationFromStructuredResult(result.mutation, input.turn, action.actionKind);
-    if (!hasMutationResult(mutation)) {
-      throw new Error("Play turn state was empty; the turn was not committed.");
-    }
-    const scene = PlaySceneRenderSchema.parse({
-      sceneText: result.sceneText,
-      suggestedActions: result.suggestedActions,
-    });
-    return { ...scene, action, mutation };
+      { role: "system", content: "Record each changed entity, relationship, state slot or evidence transition through its tool. Independent calls may be made together. Read the receipts before selecting the changes to commit with the final scene. Remove withdrawn changes from the selection. When none of those records changes, submit the turn directly with an empty selection." },
+    ], {
+      name: "submit_play_turn",
+      label: "Submit play turn",
+      description: "Submit the interpreted action, changed world fields and resulting scene together. The host commits the validated turn.",
+      parameters: playTurnSubmissionSchema(input.mode,input.choiceCount),
+      maxTurns:16,
+      supportingTools:[
+        changes.tool("record_world_entity","Record one new or updated entity shown in the scene.",entities.items,
+          entity=>delta=>delta.entities.push(entity)),
+        changes.tool("record_world_edge",edges.description!,edges.items,
+          edge=>delta=>delta.edges.push(edge)),
+        changes.tool("end_world_edge",expiredEdges.description!,expiredEdges.items,
+          edge=>delta=>delta.expiredEdges.push(edge)),
+        changes.tool("record_world_slot","Record one changed world state slot.",stateSlots.items,
+          slot=>delta=>delta.stateSlots.push(slot)),
+        changes.tool("record_evidence_transition","Record a change in the status of one piece of evidence.",evidenceTransitions.items,
+          transition=>delta=>delta.evidenceTransitions.push(transition)),
+      ],
+      validate: fields => {
+        const {action:rawAction,sceneText,suggestedActions,changeIds,...facts}=fields;
+        const delta:WorldChanges={...facts,entities:[],edges:[],expiredEdges:[],stateSlots:[],evidenceTransitions:[]};
+        for(const apply of changes.select(changeIds,"PLAY_CHANGE_RECEIPT_UNKNOWN"))apply(delta);
+        const action = PlayActionIntentSchema.parse(rawAction);
+        const mutation = mutationFromStructuredResult(validateMutationSubmission(delta), input.turn, action.actionKind);
+        if (!hasMutationResult(mutation)) {
+          throw Object.assign(new Error("Submit a concrete world transition for this turn."), {code:"PLAY_MUTATION_EMPTY"});
+        }
+        input.validateMutation?.(mutation);
+        submitted = { action, mutation, sceneText, suggestedActions };
+        return fields;
+      },
+    }, {maxTokens:8192});
+    return submitted;
   }
 
   async renderExisting(input: PlayTurnInput): Promise<PlaySceneRender> {
@@ -363,7 +375,7 @@ function buildTurnSystemPrompt(mode: "open" | "guided", language: "zh" | "en"): 
   return language === "en"
     ? [
         "Apply the activated play-world Skill and resolve one coherent interactive-fiction turn.",
-        "In one submission, normalize the player's literal action, project the authoritative world mutation, and render the resulting scene. The prose and mutation must describe the same facts.",
+        "Submit the player's literal action and resulting scene with the selected world changes. Use the same facts in the prose and in the state transition.",
         "Current active relationships and state slots take precedence over the opening premise and older entity descriptions. Check the actual holder, location and completed obligations before writing dialogue or choices. Do not restore a completed handover or payment merely because the opening described it as pending; another transfer requires a new supported action. Update an entity description when this turn makes its mutable facts obsolete.",
         "Reuse exact roster ids. The player id is always actor_player. Every concrete named person, place, object, clue, evidence item, organization, or relationship introduced in sceneText must exist in mutation or the supplied context.",
         "Physical placements point from entity to location/container with value.role=placement. Physical holdings point from holder to object with value.role=holding; when the held target is evidence, clue, claim, or proof_chain, also set value.physical=true. Knowledge is observed rather than held. Use stateSlots only when the world contract authorizes that tracking.",
@@ -374,7 +386,7 @@ function buildTurnSystemPrompt(mode: "open" | "guided", language: "zh" | "en"): 
       ].join("\n")
     : [
         "应用已激活的开放世界 Skill，完成一个前后一致的互动叙事回合。",
-        "一次提交中同时归一玩家原话、投影权威世界变化并写出结果场景；正文与 mutation 必须描述同一组事实。",
+        "按玩家原话确认行动，登记发生变化的世界事实，在最终场景中选择对应回执。正文与状态变化须描述同一组事实。",
         "当前有效关系和状态槽优先于开场前提及较早的实体描述。写对白和选项前核对实际持有人、位置和已完成事项；不能因为开场曾要求归还或付款，就把已完成交接或付款重新当作待办。再次转移必须有新的实际动作支持。本回合让实体描述中的可变事实过时时，同时更新该实体描述。",
         "复用名册精确 id，玩家 id 永远是 actor_player。sceneText 中新增的具体具名人物、地点、物件、线索、证据、组织或关系，必须已经存在于 mutation 或给定上下文。",
         "物理位置使用实体指向地点/容器且 value.role=placement；实际持有使用持有人指向物件且 value.role=holding。持有的目标若是 evidence、clue、claim、proof_chain，还必须设置 value.physical=true。知道的信息属于 observed，不是 holding。只有世界契约允许时才使用 stateSlots。",

@@ -9,7 +9,7 @@ import {loadStoryGraph} from '../interactive-film/graph-store.js';
 import {createConnectChoiceTool,createFillNodeTool,createReviseNodeTool,createDraftStructureTool,createDefineEndingTool} from '../agent/film-authoring-tools.js';
 import {createInspectFilmTool,createExportFilmTool,createSetFilmRequirementsTool} from '../harness/tools/film-delivery.js';
 import {StoryGraphSchema} from '../interactive-film/graph-schema.js';
-import {findSimpleRuntimeRoute,enumerateRuntimePaths,exploreRuntimeStates} from '../interactive-film/paths.js';
+import {findSimpleRuntimeRoute,enumerateRuntimePaths,exploreRuntimeStates,observeSharedChoiceOutcomes} from '../interactive-film/paths.js';
 import {checkFilmRequirements} from '../interactive-film/delivery-requirements.js';
 import {createProductionCapabilityRegistry} from '../harness/production-capabilities.js';
 import {createBuiltInWorkProfileRegistry} from '../harness/builtin-profiles.js';
@@ -65,6 +65,7 @@ it('proves a simple route even when earlier cycling paths exhaust general enumer
     {id:'e',type:'ending',title:'End',choices:[]},
   ]});
   expect(enumerateRuntimePaths(graph,{maxPaths:1}).truncated).toBe(true);
+  expect(observeSharedChoiceOutcomes(graph,exploreRuntimeStates(graph,{maxStates:1}))).toEqual({exhaustive:false,groups:[]});
   expect(findSimpleRuntimeRoute(graph,{endingNodeId:'e',minChoices:2}).route?.nodeIds).toEqual(['s','m','e']);
   expect(checkFilmRequirements(graph,{minRouteChoices:2,primaryEndingNodeId:'e'}).status).toBe('checks_passed');
   expect(checkFilmRequirements(graph,{minRouteChoices:3}).issues).toEqual([{code:'FILM_ROUTE_TOO_SHORT',expected:3}]);

@@ -88,6 +88,8 @@ export interface InkosEndpoint {
   readonly temperatureHint?: string;
   readonly compat?: ProviderCompat;
   readonly transportDefaults?: ProviderTransportDefaults;
+  /** Chat models verified to accept required tool selection with thinking disabled on this endpoint. */
+  readonly requiredToolChoiceModels?: readonly string[];
 
   readonly models: readonly InkosModel[];
 }

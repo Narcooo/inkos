@@ -66,6 +66,7 @@ export async function reconcileChapterStateAfterReview(
     content: params.content,
     allowReapply: true,
     baselineChapter: params.baselineChapter,
+    baselineSnapshot: params.previousProjection,
     allowNewHooks: params.allowNewHooks,
     chapterIntent: params.reducedControlInput.chapterIntent,
     contextPackage: params.reducedControlInput.contextPackage,
@@ -88,15 +89,7 @@ export async function reconcileChapterStateAfterReview(
       withStateProjectionContext(params.authorityContext,params.previousProjection,retryOutput.runtimeStateSnapshot),
     );
   } catch (error) {
-    const validation: ValidationResult = {
-      consistent: false,
-      reconciliationRequired: true,
-      observations: [{
-        code: "state-validation-unavailable",
-        summary: `State reconciliation could not be verified: ${String(error)}`,
-        evidence: [],
-      }],
-    };
+    const validation = unavailableStateValidation(error);
     return {
       kind: "unresolved",
       output: retryOutput,
@@ -155,6 +148,14 @@ export function buildStateReconciliationFeedback(
     "上一次状态结算需要对账。请对照正文修正以下差异：",
     ...corrections.map((observation) => `- [${observation.code}] ${observation.summary}${observation.sourceRefs?.length?`\n${JSON.stringify({sourceRefs:observation.sourceRefs})}`:''}`),
   ].join("\n");
+}
+
+export function unavailableStateValidation(error: unknown): ValidationResult {
+  const failureCode = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "STATE_VALIDATION_UNAVAILABLE";
+  return {consistent:false,reconciliationRequired:true,failureCode,observations:[{
+    code:"state-validation-unavailable",category:"execution",assessment:"unavailable",scope:"state-projection",
+    summary:`State validation was unavailable: ${String(error)}`,evidence:[],
+  }]};
 }
 
 export function unresolvedStateObservation(

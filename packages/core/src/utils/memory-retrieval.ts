@@ -61,15 +61,17 @@ export async function retrieveMemorySelection(params: {
   readonly chapterNumber: number;
   readonly goal: string;
   readonly semanticSelector?: MemorySemanticSelector;
+  readonly checkpointChapter?: number;
 }): Promise<MemorySelection> {
   const storyDir = join(params.bookDir, "story");
-  const stateDir = join(storyDir, "state");
+  const memoryDir = params.checkpointChapter === undefined ? storyDir : join(storyDir, "snapshots", String(params.checkpointChapter));
+  const stateDir = join(memoryDir, "state");
   const [
     volumeSummariesMarkdown,
     structuredHooks,
     structuredSummaries,
   ] = await Promise.all([
-    readOptionalText(join(storyDir, "volume_summaries.md")),
+    readOptionalText(join(memoryDir, "volume_summaries.md")),
     readStructuredState(join(stateDir, "hooks.json"), HooksStateSchema),
     readStructuredState(join(stateDir, "chapter_summaries.json"), ChapterSummariesStateSchema),
   ]);
@@ -83,7 +85,7 @@ export async function retrieveMemorySelection(params: {
   const searchableHooks = hooks.filter((hook) => hook.status !== "resolved" && hook.status !== "superseded");
 
   const summaries = structuredSummaries.rows;
-  const dbPath = join(storyDir, "memory.db");
+  const dbPath = params.checkpointChapter === undefined ? join(storyDir, "memory.db") : ":memory:";
   const searchIndex = new LocalSearchIndex(dbPath);
   try {
     const documents = buildMemorySearchDocuments({

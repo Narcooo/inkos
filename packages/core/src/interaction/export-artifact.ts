@@ -1,3 +1,4 @@
+import {exportOutput} from '../utils/export-output.js';
 import type {LengthSpec} from '../models/length-governance.js';
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -190,7 +191,7 @@ export async function writeExportArtifact(
     readonly format?: "txt" | "md" | "epub";
     readonly outputPath?: string;
   },
-): Promise<Omit<ExportArtifact, "payload" | "contentType" | "fileName">> {
+): Promise<Omit<ExportArtifact, "payload" | "contentType" | "fileName"> & {exportOutput: ReturnType<typeof exportOutput>}> {
   const artifact = await buildExportArtifact(state, bookId, options);
   await mkdir(dirname(artifact.outputPath), { recursive: true });
   await writeFile(artifact.outputPath, artifact.payload);
@@ -198,6 +199,7 @@ export async function writeExportArtifact(
     kind: artifact.kind,
     workId: artifact.workId,
     sourceDigest: artifact.sourceDigest,
+    exportOutput: exportOutput(artifact.outputPath,artifact.payload),
     exportSourcePaths: artifact.exportSourcePaths,
     delivery: artifact.delivery,
     outputPath: artifact.outputPath,

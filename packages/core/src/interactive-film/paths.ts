@@ -77,6 +77,39 @@ export function exploreRuntimeStates(
   return { states, truncated };
 }
 
+export interface SharedChoiceOutcome {
+  nodeId: string;
+  targetNodeId: string;
+  choiceIds: string[];
+  observedInputStates: number;
+  witness: { before: VarState; after: VarState };
+}
+
+/** Alternatives visible together that the player takes to the same node and state. */
+export function observeSharedChoiceOutcomes(graph: StoryGraph, runtime: ReturnType<typeof exploreRuntimeStates>) {
+  const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+  const groups = new Map<string, SharedChoiceOutcome>();
+  for (const { nodeId, state, visibleChoiceCount } of runtime.states) {
+    if (visibleChoiceCount < 2) continue;
+    const outcomes = new Map<string, { targetNodeId: string; after: VarState; choiceIds: string[] }>();
+    for (const choice of visibleChoices(nodes.get(nodeId)!, state)) {
+      const after = applyEffects(state, choice.effects);
+      const key = JSON.stringify([choice.targetNodeId, varStateKey(after)]);
+      const existing = outcomes.get(key);
+      if (existing) existing.choiceIds.push(choice.id);
+      else outcomes.set(key, { targetNodeId: choice.targetNodeId, after, choiceIds: [choice.id] });
+    }
+    for (const { targetNodeId, after, choiceIds } of outcomes.values()) {
+      if (choiceIds.length < 2) continue;
+      const key = JSON.stringify([nodeId, targetNodeId, choiceIds]);
+      const group = groups.get(key);
+      if (group) group.observedInputStates++;
+      else groups.set(key, { nodeId, targetNodeId, choiceIds, observedInputStates: 1, witness: { before: state, after } });
+    }
+  }
+  return { exhaustive: !runtime.truncated, groups: [...groups.values()] };
+}
+
 export function enumerateRuntimePaths(
   graph: StoryGraph,
   opts?: { maxPaths?: number; maxDepth?: number; includeState?:boolean },

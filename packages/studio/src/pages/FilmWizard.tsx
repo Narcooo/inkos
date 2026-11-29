@@ -33,6 +33,7 @@ interface Nav {
   toFilm: (projectId: string) => void;
   toFilmStudio: (projectId: string) => void;
   toBook: (id: string) => void;
+  toWorkChat: (workId:string,profileId:string,sessionId?:string)=>void;
   toServices: () => void;
   toImport: (tab?: "chapters" | "canon" | "fanfic" | "spinoff" | "imitation") => void;
   toStyle: () => void;

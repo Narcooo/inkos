@@ -41,6 +41,10 @@ interface RevisionPayload {
   readonly artifactId: string;
   readonly content?: string;
   readonly dataUrl?: string;
+  readonly packageSources?: {
+    readonly status: "current" | "stale";
+    readonly sources: ReadonlyArray<{ path: string; revisionId: string; currentRevisionId: string | null }>;
+  };
 }
 
 function revisionDownloadHref(payload:RevisionPayload):string{
@@ -77,7 +81,7 @@ export function WorkInspector({ workId, onBack, onChat }: {
 
   const openRevision = async (artifact: Artifact, revision: Revision) => {
     const sequence = ++previewSequence.current; setPreviewRevisionId(revision.id);
-    setPreviewLoading(true); setOperationError(""); setComparison(null);
+    setPreviewLoading(true); setSelected(null); setOperationError(""); setComparison(null);
     try {
       const payload = await fetchJson<RevisionPayload>(
         `/works/${encodeURIComponent(workId)}/artifacts/${encodeURIComponent(artifact.id)}/revisions/${encodeURIComponent(revision.id)}`,
@@ -86,7 +90,7 @@ export function WorkInspector({ workId, onBack, onChat }: {
       setSelected(payload);
       setDraft(payload.content ?? "");
       setEditing(false);
-    } catch (error) { setOperationError(String(error)); } finally {
+    } catch (error) { if (sequence === previewSequence.current) setOperationError(String(error)); } finally {
       if (sequence === previewSequence.current) setPreviewLoading(false);
     }
   };
@@ -193,6 +197,13 @@ export function WorkInspector({ workId, onBack, onChat }: {
               <a href={revisionDownloadHref(selected)} download={selected.revision.path.split('/').pop() || 'artifact'} className="inline-flex items-center gap-2 rounded border border-border px-3 py-2 text-sm"><Download size={15} />{tr("下载所选版本", "Download selected revision")}</a>
               {selectedArtifact?.currentRevisionId && selectedArtifact.currentRevisionId !== selected.revision.id && <button className="rounded border border-border px-3 py-2 text-sm" onClick={() => void compareCurrent()}>{tr("比较当前版本", "Compare with current")}</button>}
               {selectedArtifact?.currentRevisionId !== selected.revision.id && (!selectedArtifact?.currentRevisionId || comparison) && <button className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground" onClick={() => void adoptRevision()}>{tr("采用这个版本", "Adopt this revision")}</button>}
+              {selected.packageSources && <div className="w-full text-sm" role="status">
+                {selected.packageSources.status === "current" ? tr("包内版本清单与当前文件一致", "The package manifest matches the current revisions") : <>
+                  <strong>{tr("交付包包含旧版文件", "This package contains earlier revisions")}</strong>
+                  <ul>{selected.packageSources.sources.filter(source => source.revisionId !== source.currentRevisionId).map(source =>
+                    <li className="break-all" key={source.path}>{source.path} · {source.revisionId} → {source.currentRevisionId ?? tr("无当前版本", "No current revision")}</li>)}</ul>
+                </>}
+              </div>}
               {operationError && <p role="alert" className="w-full text-sm text-destructive">{operationError}</p>}
             </div>}
             {comparison?.content !== undefined && selected?.content !== undefined && <details className="mb-4 rounded border border-border p-3" open><summary>{tr("变更内容：− 当前，+ 所选", "Changes: − current, + selected")}</summary><pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap font-mono text-xs">{revisionDifference(comparison.content, selected.content)}</pre></details>}

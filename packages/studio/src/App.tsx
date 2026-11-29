@@ -92,11 +92,11 @@ export function App() {
   const nav = {
     toDashboard: () => setRoute({ page: "dashboard" }),
     toChat: () => setRoute({ page: "chat" }),
-    toBook: (bookId: string) => setRoute({ page: "book", bookId }),
+    toBook: (bookId: string,sessionId?:string) => setRoute({ page: "book", bookId,sessionId }),
     toBookSettings: (bookId: string) => setRoute({ page: "book-settings", bookId }),
     toBookCreate: () => setRoute({ page: "book-create" }),
     toWork: (workId: string) => setRoute({ page: "work", workId }),
-    toWorkChat: (workId: string, profileId: string) => setRoute({ page: "work-chat", workId, profileId }),
+    toWorkChat: (workId: string, profileId: string,sessionId?:string) => setRoute({ page: "work-chat", workId, profileId,sessionId }),
     toChapter: (bookId: string, chapterNumber: number) =>
       setRoute({ page: "chapter", bookId, chapterNumber }),
     toAnalytics: (bookId: string) => setRoute({ page: "analytics", bookId }),
@@ -243,6 +243,7 @@ export function App() {
               <ChatPage
                 activeWorkId={route.workId}
                 workProfileId={route.profileId}
+                requestedSessionId={route.sessionId}
                 mode="work"
                 nav={nav}
                 theme={theme}
@@ -277,6 +278,7 @@ export function App() {
             <div className="absolute inset-0 flex min-w-0">
               <ChatPage
                 activeBookId={route.bookId}
+                requestedSessionId={route.sessionId}
                 mode="book"
                 nav={nav}
                 theme={theme}

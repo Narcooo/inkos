@@ -1,3 +1,4 @@
+import {withWorkMutationScope} from "../utils/work-mutation-scope.js";
 import {resolveChapterLengthRequest} from '../agents/chapter-length-request.js';
 import {currentExecutionAuthorRequest} from '../harness/execution-evidence.js';
 import {chapterRevisionCandidate} from './chapter-revision-candidate.js';
@@ -8,7 +9,7 @@ import {changedSourceRegion} from '../utils/source-text.js';
 import {chapterReviewContentHash} from '../utils/chapter-review-hash.js';
 import {createBuiltInWorkProfileRegistry} from "../harness/builtin-profiles.js";
 import type { LLMClient, OnStreamProgress } from "../llm/provider.js";
-import { createLLMClient } from "../llm/provider.js";
+import { createLLMClient, withLLMModel } from "../llm/provider.js";
 import type { Logger } from "../utils/logger.js";
 import type { BookConfig, FanficMode } from "../models/book.js";
 import type { ChapterMeta } from "../models/chapter.js";
@@ -57,7 +58,8 @@ import { createWorkManifest, loadWorkManifest, saveWorkManifest } from "../harne
 import { WorkManifestSchema, type WorkManifest } from "../harness/contracts.js";
 import { syncWorkSourceArtifacts, captureWorkSourceState, changedWorkSourcePaths } from "../harness/source-sync.js";
 import { reviewChapterDraft } from "./chapter-review.js";
-import { validateChapterTruthPersistence } from "./chapter-truth-validation.js";
+import { firstPendingChapterProjection, projectionRecovery, replayChapterProjections } from "./chapter-projection-replay.js";
+import { preserveCanonicalRuntimeState, validateChapterTruthPersistence } from "./chapter-truth-validation.js";
 import { loadPersistedPlan, relativeToBookDir, savePersistedPlan } from "./persisted-governed-plan.js";
 import { selectBookReferenceContext } from "../references/reference-context.js";
 import type { ActivatedSkillGuidance } from "../agent/skill-tool.js";
@@ -142,6 +144,7 @@ export interface ChapterContextTraceSummary {
 }
 
 export interface ChapterPipelineResult {
+  readonly pendingStateProjection?: ChapterMeta["pendingStateProjection"];
   readonly delivery?: ReturnType<typeof chapterLengthDelivery>;
   readonly chapterNumber: number;
   readonly title: string;
@@ -150,6 +153,11 @@ export interface ChapterPipelineResult {
   readonly lengthTelemetry?: LengthTelemetry;
   readonly tokenUsage?: TokenUsageSummary;
   readonly contextTrace?: ChapterContextTraceSummary;
+}
+
+interface RebuiltChapterState extends ChapterPipelineResult {
+  readonly rebuiltChapters: readonly number[];
+  readonly reusedChapters: readonly number[];
 }
 
 export interface WriteChaptersOptions {
@@ -381,11 +389,11 @@ export class PipelineRunner {
       return { model: this.config.model, client: this.config.client };
     }
     if (typeof override === "string") {
-      return { model: override, client: this.config.client };
+      return { model: override, client: withLLMModel(this.config.client, override) };
     }
     // Full override — needs its own client if baseUrl differs
     if (!override.baseUrl) {
-      return { model: override.model, client: this.config.client };
+      return { model: override.model, client: withLLMModel(this.config.client, override.model) };
     }
     const base = this.config.defaultLLMConfig;
     const provider = override.provider ?? base?.provider ?? "custom";
@@ -395,6 +403,7 @@ export class PipelineRunner {
     const stream = override.stream ?? base?.stream ?? true;
     const apiFormat = base?.apiFormat ?? "chat";
     const cacheKey = [
+      override.model,
       provider,
       override.baseUrl,
       apiKeySource,
@@ -837,7 +846,12 @@ export class PipelineRunner {
   }
 
   /** Review the existing chapter and save observations without replanning its story. */
-  async reviewChapter(bookId: string, chapterNumber?: number): Promise<AuditResult & { readonly chapterNumber: number; readonly delivery?: ReturnType<typeof chapterLengthDelivery> }> {
+  async reviewChapter(bookId: string, chapterNumber?: number, stateSource?: "rebuilt-checkpoint"): Promise<AuditResult & { readonly chapterNumber: number; readonly delivery?: ReturnType<typeof chapterLengthDelivery> }> {
+    return withWorkMutationScope(this.config.projectRoot, bookId, () => this.state.acquireBookLock(bookId),
+      () => this.reviewRegisteredChapter(bookId, chapterNumber, stateSource));
+  }
+
+  private async reviewRegisteredChapter(bookId: string, chapterNumber?: number, stateSource?: "rebuilt-checkpoint") {
     const book = await this.state.loadBookConfig(bookId);
     const bookDir = this.state.bookDir(bookId);
     const targetChapter = chapterNumber ?? (await this.state.getNextChapterNumber(bookId)) - 1;
@@ -846,9 +860,24 @@ export class PipelineRunner {
     }
 
     const content = await this.readChapterContent(bookDir, targetChapter);
+    const index = await this.state.loadChapterIndex(bookId);
+    const entry = index.find(ch => ch.number === targetChapter);
+    if (!entry) {
+      throw Object.assign(new Error("The selected chapter has no registered index entry."), {
+        code: "CHAPTER_INDEX_ENTRY_MISSING", chapterNumber: targetChapter,
+      });
+    }
+    const hash = chapterReviewContentHash(content, targetChapter);
+    const sourceId = `chapter-${targetChapter}`;
+    const priorFindings = entry.observations.filter(finding => {
+      if (finding.targetHash !== hash || finding.category === "scope" || finding.category === "execution") return false;
+      if (finding.assessment === "unavailable") return finding.reviewQuestion !== undefined;
+      return finding.assessment === "issue" && (finding.reviewQuestion !== undefined ||
+        finding.sourceRefs?.some(ref => ref.sourceId === sourceId));
+    });
     const chapterBrief = await readChapterUserBrief(bookDir, targetChapter);
     const governed = await this.prepareExistingChapterContext(book,targetChapter,
-      chapterBrief ?? (book.language==='en'?`Review existing chapter ${targetChapter}.`:`审查现有第${targetChapter}章。`));
+      chapterBrief ?? (book.language==='en'?`Review existing chapter ${targetChapter}.`:`审查现有第${targetChapter}章。`), stateSource ? targetChapter : undefined);
     const auditor = new ContinuityAuditor(this.agentCtxFor("auditor", bookId));
     const language = book.language;
     this.logStage(language, {
@@ -862,12 +891,11 @@ export class PipelineRunner {
       chapterContent: content,
       chapterNumber: targetChapter,
       language,
-      auditOptions: { contextPackage: governed.contextPackage },
+      auditOptions: { contextPackage: governed.contextPackage, priorFindings },
     });
     const result: AuditResult = evaluation;
 
     // Update index with audit result
-    const index = await this.state.loadChapterIndex(bookId);
     const updated = index.map((ch) =>
       ch.number === targetChapter
         ? {
@@ -885,7 +913,7 @@ export class PipelineRunner {
     });
 
     await syncWorkSourceArtifacts({ projectRoot: this.config.projectRoot, workId: bookId, accept: true, acceptPaths: ["source/chapters/index.json"] });
-    const spec=index.find(ch=>ch.number===targetChapter)?.lengthSpec??buildLengthSpec(book.chapterWordCount,book.language,book);
+    const spec=entry.lengthSpec??buildLengthSpec(book.chapterWordCount,book.language,book);
     const delivery=chapterLengthDelivery(countChapterLength(content,spec.countingMode),spec);
     return { ...result, chapterNumber: targetChapter,...(delivery?{delivery}:{}) };
   }
@@ -973,6 +1001,10 @@ export class PipelineRunner {
         lengthLanguage,
         book,
       ));
+      const earlierGap = await firstPendingChapterProjection(bookDir, index.filter(ch=>ch.number<targetChapter), await loadRuntimeStateSnapshot(bookDir));
+      if (earlierGap !== undefined) throw Object.assign(new Error("The revision depends on a chapter with unreconciled state."), {
+        code:"STATE_PROJECTION_GAP",firstPendingChapter:earlierGap,requestedChapter:targetChapter,recovery:projectionRecovery(bookId,earlierGap),
+      });
       const baselineChapter = targetChapter - 1;
       const baselineSnapshot = await loadRuntimeStateSnapshotAtChapter({
         bookDir,
@@ -1082,7 +1114,7 @@ export class PipelineRunner {
           language,
           logger: this.config.logger,
         });
-        settledRevision = recovery.output;
+        settledRevision = recovery.kind === "reconciled" ? recovery.output : await preserveCanonicalRuntimeState({bookDir,language},recovery.output);
         stateValidation = recovery.validation;
       }
       const postRevision = await this.collectReviewObservations({
@@ -1142,6 +1174,10 @@ export class PipelineRunner {
             updatedAt: new Date().toISOString(),
             observations: [...postRevisionObservations],
             provenance: "edited" as const,
+            pendingStateProjection: isLatestChapter && settledRevision.runtimeStateApplied ? undefined : {
+              status:"degraded" as const, missingStages:["state-projection" as const], lastAppliedChapter:baselineChapter,
+              code:!isLatestChapter ? "STATE_PROJECTION_SOURCE_CHANGED" : stateValidation.failureCode ?? "STATE_PROJECTION_UNRESOLVED",
+            },
             lengthTelemetry,
             lengthSpec,
           };
@@ -1294,20 +1330,20 @@ export class PipelineRunner {
     chapterNumber?: number,
     options: { readonly allowNewHooks?: boolean } = {},
   ): Promise<{
-    readonly chapter: ChapterPipelineResult;
+    readonly chapter: RebuiltChapterState;
     readonly audit: AuditResult & { readonly chapterNumber: number };
   }> {
-    const releaseLock = await this.state.acquireBookLock(bookId);
-    try {
-      const sourceBefore = await captureWorkSourceState(this.config.projectRoot, bookId);
+    return withWorkMutationScope(this.config.projectRoot, bookId, () => this.state.acquireBookLock(bookId), async () => {
       const chapter = await this._resyncChapterArtifactsLocked(bookId, chapterNumber, options);
-      const audit = await this.reviewChapter(bookId, chapter.chapterNumber);
-      await syncWorkSourceArtifacts({projectRoot:this.config.projectRoot,workId:bookId,accept:true,
-        acceptPaths:await changedWorkSourcePaths(this.config.projectRoot,bookId,sourceBefore)});
+      const audit = await this.reviewRegisteredChapter(bookId, chapter.chapterNumber, "rebuilt-checkpoint").catch(cause => {
+        this.throwIfOperationAborted();
+        throw Object.assign(new Error("The rebuilt state was saved; the subsequent chapter audit did not finish.", {cause}),{
+          code:"STATE_PROJECTION_AUDIT_UNAVAILABLE",rebuiltChapters:chapter.rebuiltChapters,
+          recovery:{action:"longform__review_chapter",parameters:{bookId,chapterNumber:chapter.chapterNumber}},
+        });
+      });
       return { chapter, audit };
-    } finally {
-      await releaseLock();
-    }
+    });
   }
 
   private async _writeNextChapterLocked(
@@ -1354,6 +1390,14 @@ export class PipelineRunner {
     const book = await this.state.loadBookConfig(bookId);
     const bookDir = this.state.bookDir(bookId);
     const chapterNumber = await this.state.getNextChapterNumber(bookId);
+    const runtimeSnapshot = await loadRuntimeStateSnapshot(bookDir);
+    const chapterIndexBeforePersist = await this.state.loadChapterIndex(bookId);
+    const gap = await firstPendingChapterProjection(bookDir, chapterIndexBeforePersist, runtimeSnapshot);
+    if (gap !== undefined) {
+      throw Object.assign(new Error("An earlier saved chapter still needs state reconciliation before continuing."), {
+        code:"STATE_PROJECTION_GAP", firstPendingChapter:gap, requestedChapter:chapterNumber, recovery:projectionRecovery(bookId,gap),
+      });
+    }
     const stageLanguage = await this.resolveBookLanguage(book);
     this.logStage(stageLanguage, { zh: "准备章节输入", en: "preparing chapter inputs" });
     const writeInput = await this.prepareWriteInput(
@@ -1375,8 +1419,7 @@ export class PipelineRunner {
       book,
     ));
     const storyDir = join(bookDir, "story");
-    const [runtimeSnapshot, authorityStoryFrame, authorityBookRules, styleGuide] = await Promise.all([
-      loadRuntimeStateSnapshot(bookDir),readStoryFrame(bookDir),readFile(join(storyDir,"book_rules.md"),"utf-8"),
+    const [authorityStoryFrame, authorityBookRules, styleGuide] = await Promise.all([readStoryFrame(bookDir),readFile(join(storyDir,"book_rules.md"),"utf-8"),
       readFile(join(storyDir,"style_guide.md"),"utf-8").catch(error=>{if(error.code==='ENOENT')return '';throw error;}),
     ]);
     const draftCandidate=await chapterRevisionCandidate({projectRoot:this.config.projectRoot,bookId,chapterNumber,
@@ -1423,7 +1466,6 @@ export class PipelineRunner {
     // 4. Save the final chapter and truth files from a single persistence source
     this.logStage(stageLanguage, { zh: "落盘最终章节", en: "persisting final chapter" });
     this.logStage(stageLanguage, { zh: "生成最终真相文件", en: "rebuilding final truth files" });
-    const chapterIndexBeforePersist = await this.state.loadChapterIndex(bookId);
     let persistenceOutput = await this.buildPersistenceOutput(
       bookId,
       book,
@@ -1486,8 +1528,12 @@ export class PipelineRunner {
       };
     }
 
+    const pendingStateProjection: ChapterMeta["pendingStateProjection"] = persistenceOutput.runtimeStateApplied ? undefined : {
+      status:"degraded", missingStages:["state-projection"], lastAppliedChapter:persistenceOutput.runtimeStateSnapshot.manifest.lastAppliedChapter,
+      code:truthValidation.validation.failureCode ?? "STATE_PROJECTION_UNRESOLVED",
+    };
     await persistChapterArtifacts({
-      chapterNumber,
+      pendingStateProjection, chapterNumber,
       chapterTitle: persistenceOutput.title,
       auditResult,
       finalWordCount,
@@ -1522,6 +1568,7 @@ export class PipelineRunner {
     });
 
     return {
+      ...(pendingStateProjection ? {pendingStateProjection} : {}),
       chapterNumber,
       title: persistenceOutput.title,
       wordCount: finalWordCount,
@@ -1537,7 +1584,7 @@ export class PipelineRunner {
     bookId: string,
     chapterNumber?: number,
     options: { readonly allowNewHooks?: boolean } = {},
-  ): Promise<ChapterPipelineResult> {
+  ): Promise<RebuiltChapterState> {
     const book = await this.state.loadBookConfig(bookId);
     const bookDir = this.state.bookDir(bookId);
     const stageLanguage = await this.resolveBookLanguage(book);
@@ -1546,122 +1593,51 @@ export class PipelineRunner {
       throw new Error(`Book "${bookId}" has no persisted chapters to sync.`);
     }
 
-    const targetChapter = chapterNumber ?? index[index.length - 1]!.number;
-    const targetIndex = index.findIndex((chapter) => chapter.number === targetChapter);
-    if (targetIndex < 0) {
-      throw new Error(`Chapter ${targetChapter} not found in "${bookId}".`);
-    }
-
-    const targetMeta = index[targetIndex]!;
-    const latestChapter = Math.max(...index.map((chapter) => chapter.number));
-    if (targetChapter !== latestChapter) {
-      throw new Error(`Only the latest persisted chapter can be synced safely (latest is ${latestChapter}).`);
-    }
-
-    this.logStage(stageLanguage, { zh: "根据已编辑正文同步真相文件与索引", en: "syncing truth files and indexes from edited chapter body" });
-    const pipelineLang = book.language;
-    const content = await this.readChapterContent(bookDir, targetChapter);
-    const baselineChapter = targetChapter - 1;
-    const baselineSnapshot = await loadRuntimeStateSnapshotAtChapter({
-      bookDir,
-      chapterNumber: baselineChapter,
-      language: pipelineLang,
-    }).catch((error) => {
-      throw new Error(
-        `Cannot sync chapter ${targetChapter} safely: baseline snapshot ${baselineChapter} is unavailable (${String(error)})`,
-      );
-    });
-    const oldState = renderCurrentStateProjection(baselineSnapshot.currentState, pipelineLang);
-    const oldHooks = renderHooksProjection(baselineSnapshot.hooks, pipelineLang);
-    const [authorityStoryFrame, authorityBookRules] = await Promise.all([
-      readStoryFrame(bookDir), readFile(join(bookDir, "story", "book_rules.md"), "utf-8"),
-    ]);
-    const authorityContext = {storyFrame:authorityStoryFrame,bookRules:authorityBookRules,
-      chapterSummaries:renderChapterSummariesProjection(baselineSnapshot.chapterSummaries,pipelineLang)};
-
-    const reducedControlInput = await this.prepareExistingChapterContext(book,targetChapter,
-      this.config.externalContext ?? (pipelineLang==='en'?`Reconstruct facts from existing chapter ${targetChapter}, preserving its prose.`:`根据现有第${targetChapter}章重建事实，保持正文。`));
-
+    const latest = Math.max(...index.map(c => c.number));
+    const live = await loadRuntimeStateSnapshot(bookDir);
+    const firstPending = await firstPendingChapterProjection(bookDir, index, live);
+    const target = chapterNumber ?? firstPending ?? latest;
+    const targetMeta = index.find(c => c.number === target);
+    if (!targetMeta) throw Object.assign(new Error(`Chapter ${target} is absent from the saved book.`),{code:"CHAPTER_NOT_FOUND",chapterNumber:target});
+    const first = Math.min(target, firstPending ?? target);
     const writer = new WriterAgent(this.agentCtxFor("writer", bookId));
-    let syncedOutput = await writer.settleChapterState({
-      book,
-      bookDir,
-      chapterNumber: targetChapter,
-      baselineChapter,
-      allowNewHooks: options.allowNewHooks,
-      title: targetMeta.title,
-      content,
-      chapterIntent: reducedControlInput.chapterIntent,
-      contextPackage: reducedControlInput.contextPackage,
-      allowReapply: true,
-    });
     const validator = new StateValidatorAgent(this.agentCtxFor("state-validator", bookId));
-    let validation = await validator.validate(
-      content,
-      targetChapter,
-      oldState,
-      syncedOutput.updatedState,
-      oldHooks,
-      syncedOutput.updatedHooks,
-      pipelineLang,
-      withStateProjectionContext(authorityContext,baselineSnapshot,syncedOutput.runtimeStateSnapshot),
-    );
-
-    if (!validation.consistent) {
-      const recovery = await reconcileChapterStateAfterReview({
-        writer,
-        validator,
-        book,
-        bookDir,
-        chapterNumber: targetChapter,
-        baselineChapter,
-        allowNewHooks: options.allowNewHooks,
-        title: targetMeta.title,
-        content,
-        reducedControlInput: {
-          chapterIntent: reducedControlInput.chapterIntent,
-          contextPackage: reducedControlInput.contextPackage,
-        },
-        oldState,
-        oldHooks,
-        originalValidation: validation,
-        authorityContext,
-        previousProjection:baselineSnapshot,
-        language: pipelineLang,
-        logWarn: (message) => this.logWarn(pipelineLang, message),
-        logger: this.config.logger,
-      });
-      if (recovery.kind !== "reconciled") {
-        throw new Error(
-          recovery.observations[0]?.summary
-            ?? `Chapter sync still failed for chapter ${targetChapter}.`,
-        );
-      }
-      syncedOutput = recovery.output;
-      validation = recovery.validation;
-    }
-
-    if (!validation.consistent) {
-      throw new Error(`Chapter sync still failed for chapter ${targetChapter}.`);
-    }
-
-    index[targetIndex] = {
-      ...targetMeta,
-      updatedAt: new Date().toISOString(),
-      observations: targetMeta.observations.filter((observation) => observation.code !== "state-sync-required"),
-    };
-    await writer.saveChapter(bookDir, syncedOutput, pipelineLang, index);
-    return {
-      chapterNumber: targetChapter,
-      title: targetMeta.title,
-      wordCount: targetMeta.wordCount,
-      review: {
-        observations: [],
-        summary: "chapter truth/state resynced from edited body",
+    const [storyFrame, bookRules] = await Promise.all([readStoryFrame(bookDir),readFile(join(bookDir,"story","book_rules.md"),"utf8")]);
+    this.logStage(stageLanguage,{zh:`从已保存正文重建第${first}至${latest}章状态`,en:`rebuilding saved chapter projections ${first} through ${latest}`});
+    const projectionReceipt = await replayChapterProjections({projectRoot:this.config.projectRoot,bookDir,bookId,chapters:index,first,allowNewHooks:options.allowNewHooks,language:book.language,signal:this.currentAbortSignal(),
+      project: async (chapter,baseline) => {
+        const content = await this.readChapterContent(bookDir,chapter.number);
+        const chapterIntent = book.language==="en" ? "Project the facts of the saved chapter." : "根据已保存的正文重建事实。";
+        const control = {chapterIntent,contextPackage:{chapter:chapter.number,selectedContext:[
+          {source:"story/book_rules.md",reason:"Author constraints.",excerpt:bookRules,protection:"protected" as const},
+        ]}};
+        const oldState = renderCurrentStateProjection(baseline.currentState,book.language);
+        const oldHooks = renderHooksProjection(baseline.hooks,book.language);
+        const authority = {storyFrame,bookRules,chapterSummaries:renderChapterSummariesProjection(baseline.chapterSummaries,book.language)};
+        try {
+          let output = await writer.settleChapterState({book,bookDir,chapterNumber:chapter.number,title:chapter.title,content,
+            ...control,baselineSnapshot:baseline,allowNewHooks:options.allowNewHooks});
+          const validation = await validator.validate(content,chapter.number,oldState,output.updatedState,oldHooks,output.updatedHooks,
+            book.language,withStateProjectionContext(authority,baseline,output.runtimeStateSnapshot));
+          if (!validation.consistent || validation.reconciliationRequired) {
+            const recovery = await reconcileChapterStateAfterReview({writer,validator,book,bookDir,chapterNumber:chapter.number,
+              title:chapter.title,content,reducedControlInput:control,allowNewHooks:options.allowNewHooks,oldState,oldHooks,
+              originalValidation:validation,authorityContext:authority,previousProjection:baseline,language:book.language,logger:this.config.logger});
+            if (recovery.kind !== "reconciled") throw Object.assign(new Error("The chapter projection could not be reconciled."),{
+              code:recovery.validation.failureCode ?? "STATE_PROJECTION_UNRESOLVED",observations:recovery.observations});
+            output = recovery.output;
+          }
+          return {snapshot:output.runtimeStateSnapshot,currentStateMarkdown:output.updatedState,hooksMarkdown:output.updatedHooks,chapterSummariesMarkdown:output.updatedChapterSummaries};
+        } catch (cause) {
+          this.throwIfOperationAborted();
+          const code = cause instanceof Error && "code" in cause && typeof cause.code==="string" ? cause.code : "STATE_PROJECTION_REPLAY_FAILED";
+          throw Object.assign(new Error(`State recovery stopped at chapter ${chapter.number}: ${String(cause)}`,{cause}),{
+            code,chapterNumber:chapter.number,recovery:projectionRecovery(bookId,first)});
+        }
       },
-      lengthTelemetry: targetMeta.lengthTelemetry,
-      tokenUsage: targetMeta.tokenUsage,
-    };
+    });
+    return {chapterNumber:target,title:targetMeta.title,wordCount:targetMeta.wordCount,...projectionReceipt,
+      review:{observations:[],summary:"Rebuilt derived state from the saved prose."},lengthTelemetry:targetMeta.lengthTelemetry,tokenUsage:targetMeta.tokenUsage};
   }
 
   // ---------------------------------------------------------------------------
@@ -2119,6 +2095,7 @@ export class PipelineRunner {
     language: LengthLanguage;
     auditOptions: {
       temperature?: number;
+      priorFindings?: readonly Observation[];
       contextPackage: ContextPackage;
     };
   }): Promise<AuditResult> {
@@ -2135,6 +2112,7 @@ export class PipelineRunner {
       {
         language: params.language,
         contextPackage,
+        priorFindings: params.auditOptions.priorFindings,
         ...(params.auditOptions.temperature === undefined ? {} : { temperature: params.auditOptions.temperature }),
       },
     );
@@ -2178,9 +2156,9 @@ export class PipelineRunner {
     });
   }
 
-  private async prepareExistingChapterContext(book:BookConfig,chapterNumber:number,chapterIntent:string) {
+  private async prepareExistingChapterContext(book:BookConfig,chapterNumber:number,chapterIntent:string,checkpointChapter?:number) {
     const contextPackage=await new ComposerAgent(this.agentCtxFor('composer',book.id)).selectTaskContext({
-      bookDir:this.state.bookDir(book.id),chapterNumber,goal:chapterIntent,language:book.language,
+      bookDir:this.state.bookDir(book.id),chapterNumber,goal:chapterIntent,language:book.language,checkpointChapter,
     });
     const rules=await readFile(join(this.state.bookDir(book.id),'story/book_rules.md'),'utf8');
     const authorRequest=currentExecutionAuthorRequest();

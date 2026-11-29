@@ -38,7 +38,8 @@ describe("loadChaptersFromPath", () => {
       {relativePath:'works/source/source/chapters/2_Return.md',content:'# Chapter 2: Return\n\nMara returns.\n'},
       {relativePath:'works/source/source/chapters/1_Key.md',content:'# Chapter 1: Key\n\nThe key is on the desk.\n'},
     ]});
-    const initial=await loadChapterSource(root,directory);
+    await syncWorkSourceArtifacts({projectRoot:root,workId:'source',accept:true,writes:[{relativePath:'works/source/source/chapters/3.md',content:'# Chapter 3: Another\n\nKeep this out.\n'}]});
+    const initial=await loadChapterSource(root,directory,undefined,[],[1,2]);
     expect(initial.chapters.map(chapter=>chapter.title)).toEqual(['Key','Return']);
     expect(initial.lineage).toHaveLength(2);
     expect(initial.lineage.every(source=>source.sourceArtifactId&&source.sourceRevisionId)).toBe(true);
@@ -46,7 +47,7 @@ describe("loadChaptersFromPath", () => {
       {relativePath:'works/source/source/chapters/1_Key.md',content:'# Chapter 1: Key\n\nThe key is on the shelf.\n'},
       {relativePath:'works/source/source/chapters/10_Later.md',content:'# Chapter 10: Later\n\nThe owner leaves.\n'},
     ]});
-    const fresh=await loadChapterSource(root,directory);expect(fresh.chapters).toHaveLength(3);expect(fresh.chapters[0]).not.toEqual(initial.chapters[0]);
+    const fresh=await loadChapterSource(root,directory);expect(fresh.chapters).toHaveLength(4);expect(fresh.chapters[2]?.title).toBe("Another");expect(fresh.chapters[0]).not.toEqual(initial.chapters[0]);
     await writeFile(join(root,'works/source/source/unregistered.md'),'A file outside the registered source inventory.');
     await expect(loadChapterSource(root,join(root,'works/source/source/unregistered.md'))).rejects.toMatchObject({code:'SOURCE_ARTIFACT_REQUIRED'});
     await rm(directory,{recursive:true});

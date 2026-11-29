@@ -22,6 +22,7 @@ import { syncWorkSourceArtifacts } from "../harness/source-sync.js";
 import { createWorkManifest, loadWorkManifest, saveWorkManifest } from "../harness/work-store.js";
 import { readArtifactRevision } from "../harness/artifact-reader.js";
 import { createBuiltInWorkProfileRegistry } from '../harness/builtin-profiles.js';
+import { renderStoryboardPrompts } from "../harness/storyboard-prompts.js";
 import { currentExecutionAuthorRequest } from '../harness/execution-evidence.js';
 
 export interface ScriptCreationRunOptions {
@@ -224,7 +225,7 @@ export async function runInteractiveFilmCreation(
   const compiled = await agent.createInteractiveFilmPackage(input);
   const { storyTree, flags, script, storyboard } = compiled;
   const imagePromptItems = compiled.imagePrompts;
-  const imagePrompts = renderImagePrompts(imagePromptItems);
+  const imagePrompts = renderStoryboardPrompts(imagePromptItems);
   const storyGraphPath = relPath(baseDir, "story-graph.json");
   await persistCandidateArtifacts(options.projectRoot, projectId, [
     textArtifact(join(baseDir, "story-tree.md"), storyTree),
@@ -319,7 +320,7 @@ export async function runStoryboardCreation(
     textArtifact(join(baseDir, "storyboard.md"), storyboard),
   ]);
   const imagePromptItems = storyboardPackage.imagePrompts;
-  const imagePrompts = renderImagePrompts(imagePromptItems);
+  const imagePrompts = renderStoryboardPrompts(imagePromptItems);
   await ensureProjectDir(options.projectRoot, join(baseDir, "assets", "source"));
   await ensureProjectDir(options.projectRoot, join(baseDir, "assets", "generated"));
   await ensureProjectDir(options.projectRoot, join(baseDir, "assets", "selected"));
@@ -390,10 +391,6 @@ export function createStoryboardAssetsManifest(args: {
       };
     }),
   };
-}
-
-function renderImagePrompts(prompts: ReadonlyArray<string>): string {
-  return prompts.map((prompt, index) => `${index + 1}. ${prompt}`).join("\n");
 }
 
 async function resolveSourceText(

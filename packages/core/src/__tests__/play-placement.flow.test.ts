@@ -31,17 +31,19 @@ it('corrects a lost placement before committing a turn, and preserves explicit m
     const chunks:Buffer[]=[];for await(const c of req)chunks.push(Buffer.from(c));const body=JSON.parse(Buffer.concat(chunks).toString());
     calls++;
     expect(db.snapshot()).toEqual(initial);
-    const result={action:{actionKind:'walk',intent:'Go to the counter'},mutation:{summary:'The visitor reaches the counter.',entities:[],
-      edges:calls===1?[]:[{id:'visitor-place',fromId:'actor_player',toId:'counter',type:'stands beside',value:{role:'placement'}}],expiredEdges:[{edgeId:'visitor-place',reason:'Movement'}],stateSlots:[],evidenceTransitions:[],blocked:false,blockedReason:'',notes:[]},
-      sceneText:'The visitor walks to the counter.',suggestedActions:[]};
-    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{role:'assistant',tool_calls:[{id:'turn-'+calls,type:'function',function:{name:body.tools[0].function.name,arguments:JSON.stringify(result)}}]}}]}));
+    const name=calls===1?'end_world_edge':calls===3?'record_world_edge':'submit_play_turn';
+    const result=calls===1?{edgeId:'visitor-place',reason:'Movement'}:calls===3
+      ? {id:'visitor-place',fromId:'actor_player',toId:'counter',type:'stands beside',value:{role:'placement'}}
+      : {action:{actionKind:'walk',intent:'Go to the counter'},summary:'The visitor says “I am at the counter.”',changeIds:calls===2?[1]:[1,2],
+        blocked:false,blockedReason:'',notes:[],sceneText:'The visitor walks to the counter.',suggestedActions:[]};
+    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',message:{role:'assistant',tool_calls:[{id:'turn-'+calls,type:'function',function:{name,arguments:JSON.stringify(result)}}]}}]}));
   });server.listen(0,'127.0.0.1');await once(server,'listening');
   const client=createLLMClient({service:'custom',provider:'openai',configSource:'studio',model:'fixture',apiKey:'fixture',baseUrl:`http://127.0.0.1:${(server.address() as {port:number}).port}/v1`,apiFormat:'chat',stream:false,thinkingBudget:0});
   const runner=new PlayRunner({projectRoot:root,worldId:'world',runId:'main',store,db,agents:{openingState:{async extract(){throw Error('Unexpected seed');}},turn:new PlayTurnAgent({client,model:'fixture',projectRoot:root,bookId:'world'})}});
   const evidence:Array<{type:string;payload:Record<string,unknown>}>=[];
   try{
     await withExecutionEvidence((type,payload)=>evidence.push({type,payload}),()=>runner.step('Walk to the counter.'));
-    expect(calls).toBe(2);
+    expect(calls).toBe(4);
     expect(evidence.filter(e=>e.type==='worker-result-invalid').map(e=>e.payload.code)).toEqual(['PLAY_PLACEMENT_UNRESOLVED']);
     expect(db.snapshot().events).toHaveLength(1);
     expect((await store.readEvents('world','main')).map(event=>event.turn)).toEqual([1]);
