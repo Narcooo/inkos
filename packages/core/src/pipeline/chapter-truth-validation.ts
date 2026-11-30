@@ -1,10 +1,12 @@
 import type { StateValidationAuthorityContext, ValidationResult, StateValidatorAgent } from "../agents/state-validator.js";
+import {withStateProjectionContext} from '../agents/state-validator.js';
+import type {RuntimeStateSnapshot} from '../state/state-reducer.js';
 import type { WriteChapterOutput, WriterAgent } from "../agents/writer.js";
 import type { BookConfig } from "../models/book.js";
 import type { ContextPackage } from "../models/input-governance.js";
 import type { Logger } from "../utils/logger.js";
 import type { LengthLanguage } from "../utils/length-metrics.js";
-import { reconcileChapterStateAfterReview } from "./chapter-state-recovery.js";
+import { reconcileChapterStateAfterReview, unavailableStateValidation } from "./chapter-state-recovery.js";
 import { loadRuntimeStateSnapshot } from "../state/runtime-state-store.js";
 import {
   renderChapterSummariesProjection,
@@ -24,6 +26,7 @@ export async function validateChapterTruthPersistence(params: {
   readonly previousTruth: {
     readonly oldState: string;
     readonly oldHooks: string;
+    readonly snapshot?: RuntimeStateSnapshot;
   };
   readonly authorityContext?: StateValidationAuthorityContext;
   readonly reducedControlInput: {
@@ -49,20 +52,12 @@ export async function validateChapterTruthPersistence(params: {
       params.previousTruth.oldHooks,
       persistenceOutput.updatedHooks,
       params.language,
-      params.authorityContext,
+      withStateProjectionContext(params.authorityContext,params.previousTruth.snapshot,persistenceOutput.runtimeStateSnapshot),
     );
   } catch (error) {
     params.logger?.warn(`State validation error for chapter ${params.chapterNumber}: ${String(error)}`);
     return {
-      validation: {
-        consistent: false,
-        reconciliationRequired: true,
-        observations: [{
-          code: "state-validation-unavailable",
-          summary: `State validation was unavailable: ${String(error)}`,
-          evidence: [],
-        }],
-      },
+      validation: unavailableStateValidation(error),
       persistenceOutput: await preserveCanonicalRuntimeState(params, persistenceOutput),
     };
   }
@@ -91,6 +86,7 @@ export async function validateChapterTruthPersistence(params: {
       oldHooks: params.previousTruth.oldHooks,
       originalValidation: validation,
       authorityContext: params.authorityContext,
+      previousProjection:params.previousTruth.snapshot,
       language: params.language,
       logWarn: params.logWarn,
       logger: params.logger,
@@ -108,7 +104,7 @@ export async function validateChapterTruthPersistence(params: {
   };
 }
 
-async function preserveCanonicalRuntimeState(
+export async function preserveCanonicalRuntimeState(
   params: {
     readonly bookDir: string;
     readonly language: LengthLanguage;

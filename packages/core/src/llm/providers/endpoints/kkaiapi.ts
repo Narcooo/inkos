@@ -19,10 +19,12 @@ export const KKAIAPI: InkosEndpoint = {
   baseUrl: "https://api.kkaiapi.com/v1",
   modelsBaseUrl: "https://api.kkaiapi.com/v1",
   checkModel: "deepseek-v4-flash",
+  requiredToolChoiceModels: ["DeepSeek-V4-Pro-0813", "deepseek-v4.1-flash"],
   temperatureRange: [0, 2],
   defaultTemperature: 0.9,
   writingTemperature: 1.2,
   models: [
+    { id: "claude-sonnet-5-5", maxOutput: 128_000, contextWindowTokens: 1_000_000, enabled: true, releasedAt: "2026-09-28", supportsSampling: false },
     { id: "deepseek-v4-flash", maxOutput: 393216, contextWindowTokens: 1_000_000, enabled: true, releasedAt: "2026-04-24" },
     { id: "deepseek-v4-pro", maxOutput: 393216, contextWindowTokens: 1_000_000, enabled: true, releasedAt: "2026-04-24" },
     { id: "gpt-5.5", maxOutput: 128000, contextWindowTokens: 1_050_000, enabled: true },

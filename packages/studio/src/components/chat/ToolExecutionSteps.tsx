@@ -12,8 +12,10 @@ import {
   ChevronDown,
   Wrench,
   Check,
+  Download,
 } from "lucide-react";
 import { buildApiUrl } from "../../hooks/use-api";
+import {exportedRevisionDownloads} from '../../shared/tool-result';
 import { tr } from "../../lib/app-language";
 import { chatSelectors, useChatStore } from "../../store/chat";
 import { usePreferencesStore } from "../../store/preferences";
@@ -326,6 +328,8 @@ interface ChapterRevisionDetails {
 }
 
 interface ChapterStateResyncDetails {
+  readonly rebuiltChapters?: number[];
+  readonly reusedChapters?: number[];
   readonly chapterNumber?: number;
   readonly observations: ReadonlyArray<ChapterObservationDetails>;
   readonly summary?: string;
@@ -363,6 +367,8 @@ export function getChapterStateResyncDetails(exec: ToolExecution): ChapterStateR
   const details = exec.details as Record<string, unknown>;
   if (details.kind !== "chapter_state_resynced") return null;
   return {
+    rebuiltChapters: Array.isArray(details.rebuiltChapters) && details.rebuiltChapters.every(Number.isInteger) ? details.rebuiltChapters : undefined,
+    reusedChapters: Array.isArray(details.reusedChapters) && details.reusedChapters.every(Number.isInteger) ? details.reusedChapters : undefined,
     chapterNumber: numberField(details, "chapterNumber"),
     observations: parseChapterObservations(details.observations),
     summary: stringField(details, "summary"),
@@ -433,6 +439,8 @@ function ChapterStateResyncPreview({ exec }: { exec: ToolExecution }) {
           {tr("已同步", "Synced")}
         </div>
       </div>
+      {details.rebuiltChapters && details.rebuiltChapters.length > 0 && <p className="mt-2 text-sm">{tr("已重建章节", "Rebuilt chapters")} · {details.rebuiltChapters.join(", ")}</p>}
+      {details.reusedChapters && details.reusedChapters.length > 0 && <p className="mt-2 text-sm">{tr("沿用本次请求已核对的章节", "Previously rebuilt in this request")} · {details.reusedChapters.join(", ")}</p>}
       {details.summary && <div className="mt-2 text-[13px] leading-5 text-muted-foreground">{details.summary}</div>}
       <ChapterObservations observations={details.observations} title={tr("审查观察", "Review observations")} />
     </div>
@@ -863,11 +871,25 @@ function PlayEditPreview({ exec }: { exec: ToolExecution }) {
 }
 
 function hasStructuredResultPreview(exec: ToolExecution): boolean {
+  if(exportedRevisionDownloads(exec.details).length)return true;
   if (getProposedActionDetails(exec)) return true;
   if (getPlayToolDetails(exec)?.sceneText) return true;
   if (getChapterRevisionDetails(exec)) return true;
   if (getChapterStateResyncDetails(exec)) return true;
   return Boolean(getPlayEditDetails(exec));
+}
+
+function ExportDownloadPreview({exec}:{exec:ToolExecution}){
+  const artifacts=exec.status==='completed'?exportedRevisionDownloads(exec.details):[];
+  if(!artifacts.length)return null;
+  return <div className="mx-3 mb-3 mt-1 flex flex-wrap gap-2 rounded-xl border border-primary/20 bg-primary/5 px-3 py-3">
+    {artifacts.map(artifact=><a key={`${artifact.workId}/${artifact.artifactId}/${artifact.revisionId}`}
+      href={buildApiUrl(`/works/${encodeURIComponent(artifact.workId)}/artifacts/${encodeURIComponent(artifact.artifactId)}/revisions/${encodeURIComponent(artifact.revisionId)}?download=1`)!}
+      download={artifact.path.split('/').pop()} className="inline-flex items-center gap-2 rounded-md border border-primary/30 px-3 py-2 text-sm font-medium text-primary hover:bg-primary/10">
+      <Download size={16}/>{artifact.package?tr('下载交付包','Download package'):tr('下载文件','Download file')}
+      {artifacts.length>1&&<span>{artifact.path.split('/').pop()}</span>}
+    </a>)}
+  </div>;
 }
 
 function isPipelineTool(tool: string): boolean {
@@ -982,6 +1004,7 @@ function PipelineExecution({
       <ScriptStoryboardResultPreview exec={exec} onOpenFilmStudio={onOpenFilmStudio} />
       <PlayResultPreview exec={exec} />
       <PlayEditPreview exec={exec} />
+      <ExportDownloadPreview exec={exec}/>
       <ChapterContextTracePreview exec={exec} />
       <ChapterRevisionPreview exec={exec} />
       <ChapterStateResyncPreview exec={exec} />

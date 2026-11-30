@@ -230,15 +230,15 @@ export class CreativeEpisodeStore {
     return rows.map((row) => CreativeEpisodeSchema.parse({ version: HARNESS_VERSION, ...row }));
   }
 
-  listEvents(episodeId: string): CreativeEpisodeEvent[] {
+  listEvents(episodeId: string, type?: string): CreativeEpisodeEvent[] {
     const id = HarnessIdSchema.parse(episodeId);
     const rows = this.db.prepare(`
       SELECT episode_id AS episodeId, seq, timestamp, type, work_id AS workId,
              capability_id AS capabilityId, action_id AS actionId, payload_json AS payloadJson
       FROM creative_episode_events
-      WHERE episode_id = ?
+      WHERE episode_id = ? AND (? IS NULL OR type = ?)
       ORDER BY seq ASC
-    `).all(id) as unknown as ReadonlyArray<Record<string, unknown> & { readonly payloadJson: string }>;
+    `).all(id, type ?? null, type ?? null) as unknown as ReadonlyArray<Record<string, unknown> & { readonly payloadJson: string }>;
     return rows.map(({ payloadJson, capabilityId, actionId, ...row }) => CreativeEpisodeEventSchema.parse({
       version: HARNESS_VERSION,
       ...row,
@@ -246,6 +246,41 @@ export class CreativeEpisodeStore {
       ...(typeof actionId === "string" ? { actionId } : {}),
       payload: JSON.parse(payloadJson),
     }));
+  }
+
+  /** Latest recorded recovery decision for one identified operation on this Work. */
+  lastOperationRecovery(workId:string,capabilityId:string,actionId:string,operationId:string) {
+    const row=this.db.prepare(`
+      SELECT episode_id AS episodeId, seq, json_extract(payload_json,'$.code') AS failureCode,
+             json_extract(payload_json,'$.recovery.parameters.resumeOperationId') AS resumeId,
+             json_extract(payload_json,'$.recovery.parameters.replanOperationId') AS replanOperationId,
+             json_quote(json_extract(payload_json,'$.recovery.bounds')) AS boundsJson
+      FROM creative_episode_events
+      WHERE work_id=? AND capability_id=? AND action_id=? AND type='action-failed'
+        AND json_extract(payload_json,'$.recovery.action')=?
+        AND (json_extract(payload_json,'$.recovery.parameters.resumeOperationId')=?
+             OR json_extract(payload_json,'$.recovery.operationId')=?)
+      ORDER BY timestamp DESC, rowid DESC LIMIT 1
+    `).get(workId,capabilityId,actionId,`${capabilityId}__${actionId}`,operationId,operationId) as
+      {episodeId:string;seq:number;failureCode:string|null;resumeId:string|null;replanOperationId:string|null;boundsJson:string|null}|undefined;
+    if(!row)return;
+    return {episodeId:row.episodeId,seq:row.seq,failureCode:row.failureCode,replanOperationId:row.replanOperationId,resumable:row.resumeId===operationId,
+      bounds:row.boundsJson && !row.resumeId ? JSON.parse(row.boundsJson) as unknown : undefined};
+  }
+
+  /** Failed attempts in this episode, including the identity of each durable event. */
+  actionFailureHistory(episodeId: string) {
+    return {
+      episodeId,
+      failedActions: this.listEvents(episodeId, "action-failed").map(event => ({
+        seq: event.seq,
+        workId: event.workId,
+        capabilityId: event.capabilityId,
+        actionId: event.actionId,
+        ...(typeof event.payload.actionExecutionId === "string" ? { actionExecutionId: event.payload.actionExecutionId } : {}),
+        ...(typeof event.payload.code === "string" ? { code: event.payload.code } : {}),
+      })),
+    };
   }
 
   recoverInterruptedEpisodes(

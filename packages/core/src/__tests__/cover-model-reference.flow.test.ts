@@ -47,17 +47,20 @@ it("resolves configured service labels to model IDs while preserving other expli
     await writeFile(join(root, "inkos.json"), JSON.stringify(config));
     await saveSecrets(root, { services: { kkaiapi: { apiKey: "fixture-key" } } });
     const requests = [];
-    for (const coverModel of [undefined, "gpt-image-2", "kkaiapi gpt-image-2", "kkaiapi/gpt-image-2", "kkaiapi · gpt-image-2", "vendor/custom-image"]) {
+    for (const coverModel of [undefined, "gpt-image-2", "kkaiapi gpt-image-2", "kkaiapi/gpt-image-2", "kkaiapi · gpt-image-2", "kkaiapi:gpt-image-2", "vendor/custom-image", "vendor:custom-image"]) {
       requests.push(await resolveCoverGenerationRequest({ root, coverModel }));
     }
     expect(requests.map(request => request.model)).toEqual([
-      "gpt-image-2", "gpt-image-2", "gpt-image-2", "gpt-image-2", "gpt-image-2", "vendor/custom-image",
+      "gpt-image-2", "gpt-image-2", "gpt-image-2", "gpt-image-2", "gpt-image-2", "gpt-image-2", "vendor/custom-image", "vendor:custom-image",
     ]);
     expect(requests.every(request => request.baseUrl === "https://api.kkaiapi.com/v1" && request.apiKey === "fixture-key")).toBe(true);
     config.llm.cover.model = "vendor/custom-image";
     await writeFile(join(root, "inkos.json"), JSON.stringify(config));
     expect((await resolveCoverGenerationRequest({ root, coverModel: "kkaiapi/vendor/custom-image" })).model).toBe("vendor/custom-image");
     expect((await resolveCoverGenerationRequest({ root, coverModel: "kkaiapi/unknown-model" })).model).toBe("kkaiapi/unknown-model");
+    config.llm.cover.model="kkaiapi:gpt-image-2";
+    await writeFile(join(root,"inkos.json"),JSON.stringify(config));
+    expect((await resolveCoverGenerationRequest({root})).model).toBe("gpt-image-2");
     vi.stubEnv("INKOS_COVER_BASE_URL", "https://api.kkaiapi.com/v1");
     vi.stubEnv("INKOS_COVER_API_KEY", "fixture-key");
     expect((await resolveCoverGenerationRequest({ root, coverModel: "kkaiapi/gpt-image-2" })).model).toBe("gpt-image-2");

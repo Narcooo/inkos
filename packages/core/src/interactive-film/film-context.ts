@@ -23,3 +23,15 @@ export function buildFilmAuthoringContext(graph: StoryGraph): string {
   // adjacent node. The shared worker context budget handles large graphs.
   return JSON.stringify(graph);
 }
+
+/** The node being authored and the choices through which a player can enter it. */
+export function nodeAuthoringInputs(graph: StoryGraph | null, nodeId: string) {
+  const nodes = graph?.nodes ?? [];
+  return {
+    nodeId,
+    node: nodes.find(node => node.id === nodeId) ?? null,
+    incomingChoices: nodes.flatMap(node => node.choices
+      .filter(choice => choice.targetNodeId === nodeId)
+      .map(choice => ({sourceNodeId: node.id, choice}))),
+  };
+}

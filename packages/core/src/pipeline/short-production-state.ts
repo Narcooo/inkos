@@ -1,3 +1,4 @@
+import {ReviewQuestionProgressSchema} from '../agents/review-question-groups.js';
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -11,13 +12,24 @@ export const ShortStageSchema = z.object({
   inputHash: z.string(),
   requestHash: z.string().optional(),
   reviewHash:z.string().optional(),
+  savedGeneration: z.object({generationId:z.string(),artifactId:z.string(),revisionId:z.string(),manuscriptRevisionId:z.string()}).strict().optional(),
+  reviewedArtifact:z.object({artifactId:z.string(),revisionId:z.string()}).strict().optional(),
+  retainedCover:z.object({workId:z.string(),artifactId:z.string(),revisionId:z.string(),checksum:z.string()}).strict().optional(),
+  reviewedReference:z.object({workId:z.string(),artifactId:z.string(),revisionId:z.string(),checksum:z.string()}).strict().optional(),
+  comparison: z.object({
+    scope: z.enum(["episode_start", "parent_revision"]),
+    before: z.object({artifactId:z.string(),revisionId:z.string(),checksum:z.string()}).strict(),
+    after: z.object({artifactId:z.string(),revisionId:z.string(),checksum:z.string()}).strict(),
+  }).strict().optional(),
   updatedAt: z.string(),
   observations: z.array(ObservationSchema),
   error: z.string().optional(),
+  errorCode: z.string().optional(),
 }).strict();
 export const ShortProductionStateSchema = z.object({
   version: z.literal(2),
   intent: z.string(),
+  outlineSource: z.object({workId:z.string(),artifactId:z.string(),revisionId:z.string(),checksum:z.string()}).strict().optional(),
   target: z.object({
     title:z.string().min(1).optional(),
     chapterCount:z.number().int().positive(),
@@ -25,10 +37,12 @@ export const ShortProductionStateSchema = z.object({
     minChapterLength:z.number().int().positive().optional(),
     maxChapterLength:z.number().int().positive().optional(),
     openingHookChars:z.number().int().positive().optional(),
+    coverRequired:z.boolean().optional(),
     language:z.enum(["zh","en"]),
   }).optional(),
   revisionRequest: z.string().optional(),
   reviewScope: z.string().optional(),
+  reviewQuestionProgress:z.object({key:z.string(),groups:ReviewQuestionProgressSchema}).strict().optional(),
   delivery: z.object({
     status:z.enum(['checks_passed','needs_revision','unverified']),inputHash:z.string(),observations:z.array(ObservationSchema),
     measurements:z.object({

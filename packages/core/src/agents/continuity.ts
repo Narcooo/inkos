@@ -7,11 +7,13 @@ import {readArtifactRevision} from '../harness/artifact-reader.js';
 import {currentExecutionBaselineWork} from '../harness/execution-evidence.js';
 import {chapterDocumentBody} from '../utils/chapter-document.js';
 import {changedSourceRegion} from '../utils/source-text.js';
+import {chapterReviewContentHash} from '../utils/chapter-review-hash.js';
 
 export interface AuditResult {
   readonly observations: ReadonlyArray<Observation>;
   readonly summary: string;
   readonly unavailable?: boolean;
+  readonly reviewedContentHash?: string;
   readonly reviewedArtifact?: {workId:string;artifactId:string;revisionId:string};
   readonly tokenUsage?: {
     readonly promptTokens: number;
@@ -34,6 +36,7 @@ export class ContinuityAuditor extends BaseAgent {
       readonly language: "zh" | "en";
       readonly contextPackage: ContextPackage;
       readonly temperature?: number;
+      readonly priorFindings?: readonly Observation[];
     },
   ): Promise<AuditResult> {
     const isEnglish = options.language === "en";
@@ -71,12 +74,16 @@ export class ContinuityAuditor extends BaseAgent {
         }
       }
     }
-    const userPrompt = JSON.stringify({ chapterNumber,comparison, sources: [...sources].map(([sourceId, content]) => ({ sourceId, numberedLines: numberReviewSource(content) })) });
+    const prior = options.priorFindings ?? [];
+    const requiredChecks = new Map(prior.map(finding => [finding.code, finding.reviewQuestion ?? finding.summary]));
+    const userPrompt = JSON.stringify({ chapterNumber,comparison,
+      ...(prior.length ? {previousFindings:prior.map(({code,summary,sourceRefs})=>({code,summary,sourceRefs}))} : {}), sources: [...sources].map(([sourceId, content]) => ({ sourceId, numberedLines: numberReviewSource(content) })) });
 
     const { result, usage } = await this.submitSourcedReview(
       [
         { role: "system", content: systemPrompt },
         ...(comparison?[{role:'system' as const,content:'Separately check the actual before/current changes against the author-authorized revision region. Classify verified changes outside that region as scope and cite both versions. Classify ordinary content findings as quality and tool/external-operation claims as execution. Missing comparison evidence is unavailable, not a scope violation. A narrow edit request does not narrow a separately requested whole-chapter review.'}]:[]),
+        ...(prior.length ? [{role:"system" as const,content:"Use the supplied finding codes for the required checks. Cite the current chapter for each substantive disposition. Use unavailable when the current sources do not settle a check."}] : []),
         { role: "user", content: userPrompt },
       ],
       sources, {
@@ -86,8 +93,15 @@ export class ContinuityAuditor extends BaseAgent {
           ? "Submit evidence-backed observations only."
           : "只提交有证据的审稿观察。",
       },
-      { temperature: options.temperature ?? 0.3, maxTokens: Math.min(4096, this.ctx.client.defaults.maxTokens),categoryRequired:!!comparison,
+      { temperature: options.temperature, maxTokens: Math.min(4096, this.ctx.client.defaults.maxTokens),categoryRequired:!!comparison,requiredChecks,
         validateObservations:observations=>{
+          for(const finding of observations){
+            if(requiredChecks.has(finding.code) && (finding.category==='scope'||finding.category==='execution'||
+              (finding.assessment!=='unavailable' && !finding.sourceRefs.some(ref=>ref.sourceId===primarySourceId)))){
+              throw Object.assign(new Error("Reassess this content finding using evidence from the current chapter or report that the evidence is unavailable."),
+                {code:"CHAPTER_RECHECK_EVIDENCE_REQUIRED",findingCode:finding.code});
+            }
+          }
           for(const observation of observations.filter(item=>item.category==='scope'&&item.assessment==='issue')){
             const ids=new Set(observation.sourceRefs.map(ref=>ref.sourceId));
             if(!comparison||comparison.before.revisionId===comparison.after.revisionId||!ids.has(comparison.sourceId)||!ids.has(primarySourceId))throw Object.assign(new Error('A scope violation requires distinct verified before/current sources and citations to both.'),{code:'REVIEW_SCOPE_EVIDENCE_REQUIRED'});
@@ -95,10 +109,12 @@ export class ContinuityAuditor extends BaseAgent {
         },
       },
     );
+    const reviewedContentHash = chapterReviewContentHash(chapterContent,chapterNumber);
     return {
-      observations: result.observations,
+      observations: result.observations.map(observation => ({...observation,targetHash:reviewedContentHash})),
       summary: result.summary,
       tokenUsage: usage,
+      reviewedContentHash,
       ...(reviewedArtifact?{reviewedArtifact}:{}),
     };
   }

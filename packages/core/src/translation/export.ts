@@ -1,3 +1,4 @@
+import {exportOutput} from '../utils/export-output.js';
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { toPosixPath } from "../utils/posix-path.js";
@@ -19,6 +20,7 @@ export async function writeTranslationExport(
   const outputPath = options.outputPath ?? join(translationProjectDir(projectRoot, projectId), "exports", `${safeFilename(manifest.title)}.${format}`);
   await mkdir(dirname(outputPath), { recursive: true });
 
+  let payload: string | Buffer;
   if (format === "epub") {
     const chapters: Array<{ title: string; content: string }> = [];
     for (const chapterInfo of manifest.chapters) {
@@ -33,19 +35,22 @@ export async function writeTranslationExport(
       });
     }
     const epub = new EPub({ title: manifest.title, lang: manifest.targetLanguage }, chapters);
-    await writeFile(outputPath, await epub.genEpub());
+    payload=await epub.genEpub();
   } else {
-    await writeFile(outputPath, await renderTextExport(projectRoot, projectId, format), "utf-8");
+    payload=await renderTextExport(projectRoot, projectId, format);
   }
 
+  await writeFile(outputPath,payload);
   await syncWorkSourceArtifacts({ projectRoot, workId: projectId, accept: true,
     acceptPaths: [toPosixPath(relative(join(projectRoot, "works", projectId), outputPath))],
   });
 
   return {
     outputPath,
+    exportOutput:exportOutput(outputPath,payload),
     format,
     chaptersExported: manifest.chapters.length,
+    exportSourcePaths: manifest.chapters.map(chapter=>chapter.translatedPath),
   };
 }
 

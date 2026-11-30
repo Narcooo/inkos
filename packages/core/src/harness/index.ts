@@ -133,3 +133,5 @@ export { syncWorkSourceArtifacts, createInitialWorkManifestWrite } from "./sourc
 export { migrateLegacyWorks, type LegacyMigrationItem } from "./legacy-migration.js";
 
 export { createShortProductionStageTools } from "./tools/short-production.js";
+
+export { inspectPackageSources, isWorkPackagePath } from "./package-sources.js";

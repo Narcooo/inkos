@@ -1,7 +1,11 @@
+import {isDeepStrictEqual} from "node:util";
+import {nodeAuthoringInputs} from "./film-context.js";
+import { changedPlayerChoices } from "./choice-edits.js";
+import { structuredEditCheck } from "../harness/structured-edit-permission.js";
 import { readFile } from "node:fs/promises";
 import { join, dirname, relative } from "node:path";
 import { StoryGraphSchema, type StoryGraph } from "./graph-schema.js";
-import { assertVariableTypes } from "./validation.js";
+import { assertVariableTypes, assertDisplayText } from "./validation.js";
 import { z } from "zod";
 import { applyStoryGraphDelta, type StoryGraphDelta } from "./delta.js";
 import { loadStoryGraph, storyGraphPath } from "./graph-store.js";
@@ -82,6 +86,22 @@ async function commitAuthoringFiles(root: string, projectId: string, writes: Ato
   await syncWorkSourceArtifacts({projectRoot:root,workId:projectId,writes,accept:true});
 }
 
+async function prepareChoicePermission(root: string, projectId: string, propose: (graph: StoryGraph) => StoryGraph) {
+  const check = structuredEditCheck(projectId, "source/story-graph.json");
+  if (!check) return;
+  const graph = await loadStoryGraph(root, projectId);
+  if (!graph) throw Object.assign(new Error("The registered story graph is missing."), {code: "STORY_GRAPH_REQUIRED"});
+  const reviewed = changedPlayerChoices(graph, propose(graph));
+  await check(reviewed);
+  // Only the change that was checked may commit. Unrelated concurrent writes
+  // are preserved when the delta is applied to the current locked graph.
+  return (current: StoryGraph, proposed: StoryGraph) => {
+    if (!isDeepStrictEqual(reviewed, changedPlayerChoices(current, proposed))) {
+      throw Object.assign(new Error("Player choices changed during the edit. Read the current graph before retrying."), {code: "FILM_CHOICE_SOURCE_CHANGED"});
+    }
+  };
+}
+
 /**
  * Applies a delta to the project's story graph and advances the authoring rev.
  *
@@ -96,19 +116,32 @@ export async function applyGraphDelta(params: {
   projectRoot: string;
   projectId: string;
   delta: StoryGraphDelta;
+  expectedNode?: ReturnType<typeof nodeAuthoringInputs>;
   phase?: AuthoringState["phase"];
 }): Promise<{ graph: StoryGraph; rev: number }> {
+  const choicePermission = params.delta.nodes && await prepareChoicePermission(params.projectRoot, params.projectId,
+    graph => applyStoryGraphDelta({graph, delta: params.delta}));
   return withProjectLock(params.projectRoot, params.projectId, async () => {
     let title=params.projectId;
     try {title=(await loadWorkManifest(params.projectRoot,params.projectId)).title;}
     catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
     const current = (await loadStoryGraph(params.projectRoot, params.projectId)) ?? emptyGraph(params.projectId,title);
+    if (params.expectedNode && !isDeepStrictEqual(params.expectedNode, nodeAuthoringInputs(current, params.expectedNode.nodeId))) {
+      throw Object.assign(new Error("The scene or its incoming choices changed during writing. Read the current graph and retry the scene."), {
+        code: "FILM_NODE_SOURCE_CHANGED", nodeId: params.expectedNode.nodeId,
+      });
+    }
     const state = await loadAuthoringState(params.projectRoot, params.projectId);
 
     // Snapshot the pre-apply graph under the current rev so revert(rev) restores it.
     // Note: no snapshot is written for the latest rev — the live graph file IS the latest rev.
     const graph = applyStoryGraphDelta({ graph: current, delta: params.delta });
+    choicePermission?.(current, graph);
     assertVariableTypes(graph);
+    // Validate submitted text while allowing legacy findings to be corrected
+    // incrementally. Export validation checks the complete graph.
+    assertDisplayText({...graph,title:'',nodes:params.delta.nodes?.upsert??[],
+      endings:params.delta.endings?.upsert??[],characters:params.delta.characters?.upsert??[]});
 
     const nextRev = state.rev + 1;
     const nextState: AuthoringState = { phase: params.phase ?? state.phase, rev: nextRev, phaseRevs: state.phaseRevs };
@@ -130,6 +163,11 @@ export async function revertToSnapshot(params: {
     const file = join(snapshotDir(params.projectRoot, params.projectId), `${params.rev}.json`);
     const graph = StoryGraphSchema.parse(JSON.parse(await readFile(file, "utf-8")));
     const current = await loadStoryGraph(params.projectRoot,params.projectId);
+    const check = structuredEditCheck(params.projectId, "source/story-graph.json");
+    if (check) {
+      if (!current) throw Object.assign(new Error("The registered story graph is missing."), {code: "STORY_GRAPH_REQUIRED"});
+      await check(changedPlayerChoices(current,graph));
+    }
     const state = await loadAuthoringState(params.projectRoot,params.projectId);
     await commitAuthoringFiles(params.projectRoot,params.projectId,[
       ...(current?[{relativePath:relative(params.projectRoot,join(snapshotDir(params.projectRoot,params.projectId),`${state.rev}.json`)),content:JSON.stringify(current,null,2)}]:[]),

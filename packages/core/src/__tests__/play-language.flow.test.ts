@@ -3,6 +3,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {expect,it} from 'vitest';
 import {createPlayStartTool} from '../agent/agent-tools.js';
+import {executeExplicitCapabilityTool} from '../harness/explicit-action.js';
+import {createExportPlayableWorldTool} from '../harness/tools/playable-world-export.js';
 import {PlayStore} from '../play/play-store.js';
 import {PlayRunner} from '../play/play-runner.js';
 import {seedPlayGraph} from '../play/play-reducer.js';
@@ -46,4 +48,46 @@ it('persists the requested world language over the project default and uses it o
     expect(after).toMatchObject({title:before.title,profileId:before.profileId,language:before.language,createdAt:before.createdAt,metadata:before.metadata,lineage:before.lineage});
     expect(after.artifacts.find(artifact=>artifact.id===before.artifacts[0].id)).toEqual(before.artifacts[0]);
   }finally{await rm(root,{recursive:true,force:true});}
+});
+
+it('can retry an unbound guided opening, export its exact world, and reenter with one transcript entry', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'inkos-opening-retry-'));
+  const store = new PlayStore(root);
+  const pipeline = {runWithAgentContext: async (_: unknown, action: () => unknown) => action(), createAgentContext: () => ({})};
+  const params = {title:'Rehearsal', language:'en' as const, initialScene:'The stage door is open.', choiceCount:2,
+    suggestedActions:['Ask the director','Find the understudy']};
+  let seedCalls = 0;
+  try {
+    const start = createPlayStartTool(pipeline as never,root,'rehearsal','guided',{runnerFactory:({db})=>({seedOpening:async()=>{
+      if (++seedCalls === 1) throw Object.assign(new Error('Opening service failed'),{code:'MODEL_EMPTY_RESPONSE'});
+      const mutation = PlayMutationSchema.parse({turn:0,eventId:'opening',actionKind:'look',summary:'A rehearsal begins.',
+        entities:{upsert:[
+          {id:'actor_player',type:'actor',label:'Assistant',summary:'Backstage',createdEventId:'opening',updatedEventId:'opening'},
+          {id:'stage',type:'location',label:'Stage',summary:'A rehearsal hall',createdEventId:'opening',updatedEventId:'opening'},
+        ]},edges:{upsert:[],expire:[]},stateSlots:{upsert:[]},evidence:{transitions:[]},blocked:false,blockedReason:'',notes:[]});
+      seedPlayGraph({db,mutation});return {mutation};
+    }})});
+    const execute = (parameters: typeof params) => executeExplicitCapabilityTool({projectRoot:root,
+      authorRequest:'Start a guided rehearsal with two choices.',binding:{profileId:'interactive-world',capabilityId:'interactive-world',actionId:start.name,risk:'recoverable-write'},tool:start,parameters});
+    await expect(execute({...params,suggestedActions:[]})).rejects.toMatchObject({code:'PLAY_CHOICE_COUNT_MISMATCH'});
+    expect(await store.loadWorld('rehearsal')).toBeNull();
+    await expect(execute(params)).rejects.toMatchObject({code:'MODEL_EMPTY_RESPONSE'});
+    expect(await store.hasPlayableOpening('rehearsal','main')).toBe(false);
+    await syncWorkSourceArtifacts({projectRoot:root,workId:'rehearsal',accept:false,writes:[
+      {relativePath:'works/rehearsal/source/notes.md',content:'An unrelated draft'},
+    ]});
+    await execute(params);
+    expect(await store.hasPlayableOpening('rehearsal','main')).toBe(true);
+    const first = await loadWorkManifest(root,'rehearsal');
+    const recorded = await store.readPresentation('rehearsal','main');
+    const resume = await execute({...params,initialScene:'A different opening.',suggestedActions:[]});
+    expect(resume.data).toMatchObject({sceneText:recorded!.sceneText,suggestedActions:params.suggestedActions});
+    expect(await store.readTranscript('rehearsal','main')).toHaveLength(1);
+    expect(seedCalls).toBe(2);
+    expect((await loadWorkManifest(root,'rehearsal')).artifacts).toEqual(first.artifacts);
+    expect(first.artifacts.find(a=>a.revisions.some(r=>r.path==='source/notes.md'))!.currentRevisionId).toBeNull();
+    const exported=await createExportPlayableWorldTool(root,'rehearsal').execute('export',{runId:'main'});
+    const world=first.artifacts.find(a=>a.revisions.some(r=>r.path==='source/world.json'))!;
+    expect(exported.details).toMatchObject({turn:0,includedSources:expect.arrayContaining([expect.objectContaining({artifactId:world.id,revisionId:world.currentRevisionId})])});
+  } finally {await rm(root,{recursive:true,force:true});}
 });

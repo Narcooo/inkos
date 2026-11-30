@@ -69,9 +69,11 @@
     "@sinclair/typebox": "^0.34.49",
     "dotenv": "^16.4.0",
     "epub-gen-memory": "^1.0.10",
-    "jszip": "3.10.1",
+    "image-size": "2.0.2",
     "js-yaml": "^4.1.1",
-    "undici": "6.21.3",
+    "jszip": "3.10.1",
+    "sharp": "0.35.5",
+    "undici": "7.25.0",
     "unpdf": "^1.6.2",
     "zod": "^3.25.76"
   },

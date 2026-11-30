@@ -3,6 +3,8 @@ import type {
   ValidationResult,
 } from "../agents/state-validator.js";
 import type { StateValidatorAgent } from "../agents/state-validator.js";
+import {withStateProjectionContext} from '../agents/state-validator.js';
+import type {RuntimeStateSnapshot} from '../state/state-reducer.js';
 import type { StateValidationAuthorityContext } from "../agents/state-validator.js";
 import type { WriteChapterOutput } from "../agents/writer.js";
 import type { WriterAgent } from "../agents/writer.js";
@@ -29,6 +31,7 @@ export interface SettlementRetryParams {
   readonly oldHooks: string;
   readonly originalValidation: ValidationResult;
   readonly authorityContext?: StateValidationAuthorityContext;
+  readonly previousProjection?: RuntimeStateSnapshot;
   readonly language: LengthLanguage;
   readonly logWarn?: (message: { zh: string; en: string }) => void;
   readonly logger?: Pick<Logger, "warn">;
@@ -63,6 +66,7 @@ export async function reconcileChapterStateAfterReview(
     content: params.content,
     allowReapply: true,
     baselineChapter: params.baselineChapter,
+    baselineSnapshot: params.previousProjection,
     allowNewHooks: params.allowNewHooks,
     chapterIntent: params.reducedControlInput.chapterIntent,
     contextPackage: params.reducedControlInput.contextPackage,
@@ -82,18 +86,10 @@ export async function reconcileChapterStateAfterReview(
       params.oldHooks,
       retryOutput.updatedHooks,
       params.language,
-      params.authorityContext,
+      withStateProjectionContext(params.authorityContext,params.previousProjection,retryOutput.runtimeStateSnapshot),
     );
   } catch (error) {
-    const validation: ValidationResult = {
-      consistent: false,
-      reconciliationRequired: true,
-      observations: [{
-        code: "state-validation-unavailable",
-        summary: `State reconciliation could not be verified: ${String(error)}`,
-        evidence: [],
-      }],
-    };
+    const validation = unavailableStateValidation(error);
     return {
       kind: "unresolved",
       output: retryOutput,
@@ -134,7 +130,8 @@ export function buildStateReconciliationFeedback(
   observations: ReadonlyArray<Observation>,
   language: LengthLanguage,
 ): string {
-  if (observations.length === 0) {
+  const corrections=observations.filter(observation=>observation.assessment===undefined||observation.assessment==='issue');
+  if (corrections.length === 0) {
     return language === "en"
       ? "The previous settlement contradicted the chapter text. Reconcile truth files strictly to the body."
       : "上一次状态结算与正文矛盾。请严格以正文为准修正 truth files。";
@@ -143,14 +140,22 @@ export function buildStateReconciliationFeedback(
   if (language === "en") {
     return [
       "The previous settlement needs reconciliation. Align these differences with the chapter body:",
-      ...observations.map((observation) => `- [${observation.code}] ${observation.summary}`),
+      ...corrections.map((observation) => `- [${observation.code}] ${observation.summary}${observation.sourceRefs?.length?`\n${JSON.stringify({sourceRefs:observation.sourceRefs})}`:''}`),
     ].join("\n");
   }
 
   return [
     "上一次状态结算需要对账。请对照正文修正以下差异：",
-    ...observations.map((observation) => `- [${observation.code}] ${observation.summary}`),
+    ...corrections.map((observation) => `- [${observation.code}] ${observation.summary}${observation.sourceRefs?.length?`\n${JSON.stringify({sourceRefs:observation.sourceRefs})}`:''}`),
   ].join("\n");
+}
+
+export function unavailableStateValidation(error: unknown): ValidationResult {
+  const failureCode = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "STATE_VALIDATION_UNAVAILABLE";
+  return {consistent:false,reconciliationRequired:true,failureCode,observations:[{
+    code:"state-validation-unavailable",category:"execution",assessment:"unavailable",scope:"state-projection",
+    summary:`State validation was unavailable: ${String(error)}`,evidence:[],
+  }]};
 }
 
 export function unresolvedStateObservation(

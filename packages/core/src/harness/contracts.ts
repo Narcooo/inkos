@@ -142,6 +142,74 @@ export const ActionArtifactRefSchema = z.object({
 }).strict();
 export type ActionArtifactRef = z.infer<typeof ActionArtifactRefSchema>;
 
+export const ArtifactFieldScopeSchema=ActionArtifactRefSchema.extend({
+  separateCoverBriefQuote:z.string().min(1).nullable().optional(),
+  revisionId:HarnessIdSchema,path:RelativeArtifactPathSchema,
+  protectedFields:z.array(z.object({field:z.string(),quote:z.string().min(1)}).strict()),
+  requiredSourceFields:z.array(z.object({field:z.string(),quote:z.string().min(1)}).strict()),
+  permissionDecisions:z.array(z.object({
+    field:z.string(),decision:z.enum(["revise","preserve","unclear"]),quote:z.string().min(1),
+  }).strict()).optional(),
+}).strict();
+export type ArtifactFieldScope=z.infer<typeof ArtifactFieldScopeSchema>;
+
+const ArchiveContinuationSchema=z.object({
+  source:ActionArtifactRefSchema.extend({revisionId:HarnessIdSchema,path:RelativeArtifactPathSchema}),
+  mode:z.enum(["same_members","new_selection"]),quote:z.string(),
+  priorManifest:z.discriminatedUnion("status",[z.object({status:z.literal("available")}).strict(),
+    z.object({status:z.literal("degraded"),missingStages:z.tuple([z.literal("previous_archive_manifest")]),code:z.string()}).strict()]).optional(),
+  members:z.array(z.object({artifactId:WorkResourceIdSchema,path:RelativeArtifactPathSchema}).strict()),
+}).strict();
+export type ArchiveContinuation=z.infer<typeof ArchiveContinuationSchema>;
+
+const DeliveryOperation = z.enum(["review", "export", "package", "generate_cover"]);
+
+export const OperationReceiptSchema = z.object({
+  operation: DeliveryOperation,
+  output: ActionArtifactRefSchema.extend({revisionId: HarnessIdSchema}).optional(),
+  playable:z.literal(true).optional(),
+  sources: z.array(ActionArtifactRefSchema.extend({revisionId: HarnessIdSchema})).min(1),
+}).strict();
+export type OperationReceipt = z.infer<typeof OperationReceiptSchema>;
+
+export const DeliveryTargetSchema=ActionArtifactRefSchema.omit({path:true}).extend({version:z.enum(['current','fixed']).default('current')});
+export const DeliveryRequirementSchema=z.object({
+  id:z.string().min(1),operation:DeliveryOperation,sourceQuote:z.string().trim().min(1),
+  beforeDraft:z.literal(true).optional(),
+  playable:z.literal(true).optional(),
+  targets:z.array(DeliveryTargetSchema).default([]),
+}).strict();
+const CreationBindingMemberSchema = z.object({workId:WorkResourceIdSchema, artifactId:WorkResourceIdSchema}).strict();
+export const RequestDeliveryStateSchema=z.object({
+  version:z.literal(1),authorRequest:z.string(),declared:z.boolean(),
+  // Historical provenance only; completion does not classify creation to gate quality opinions.
+  newContentQuote:z.string().nullable().optional(),
+  coverQuote:z.string().nullable().optional(),
+  sourceBindingQuote:z.string().nullable().optional(),
+  creationBindings:z.array(z.object({
+    targetWorkId:WorkResourceIdSchema, required:z.array(CreationBindingMemberSchema), excluded:z.array(CreationBindingMemberSchema),
+    bindingQuote:z.string().min(1).optional(), exclusionQuote:z.string().min(1).optional(),
+  }).strict()).optional(),
+  chapterProductionScopes:z.array(z.object({
+    workId:WorkResourceIdSchema, authorQuote:z.string(),
+    ranges:z.array(z.tuple([z.number().int().positive().max(Number.MAX_SAFE_INTEGER-1),z.number().int().positive().max(Number.MAX_SAFE_INTEGER-1)])
+      .refine(([first,last])=>first<=last)),
+  }).strict().refine(scope=>Boolean(scope.authorQuote.trim())===Boolean(scope.ranges.length))).optional(),
+  fieldScope:ArtifactFieldScopeSchema.optional(),
+  coverStorySourceQuote:z.string().nullable().optional(),
+  reviewSubjectsVersion:z.union([z.literal(2),z.literal(3)]).optional(),
+  requestedEdits:z.array(z.object({
+    workId:WorkResourceIdSchema,artifactId:WorkResourceIdSchema,baselineRevisionId:HarnessIdSchema,
+    quote:z.string().min(1),writtenRevisionId:HarnessIdSchema.optional(),
+  }).strict()).optional(),
+  currentReviewSubjects:z.array(z.object({workId:WorkResourceIdSchema,artifactId:WorkResourceIdSchema,quote:z.string().min(1)}).strict()).optional(),
+  archiveContinuation:ArchiveContinuationSchema.optional(),
+  generationRequirementsChecked:z.literal(true).optional(),
+  exportFormatChecked:z.literal(true).optional(),
+  steps:z.array(DeliveryRequirementSchema),receipts:z.array(OperationReceiptSchema),
+}).strict();
+export type RequestDeliveryState=z.infer<typeof RequestDeliveryStateSchema>;
+
 export const ActionObservationSchema = ObservationSchema;
 export type ActionObservation = Observation;
 
@@ -149,8 +217,10 @@ export const ActionResultSchema = z.object({
   status: z.literal("success"),
   summary: z.string().min(1),
   content: z.string().optional(),
+  images: z.array(z.object({type:z.literal('image'),data:z.string().min(1),mimeType:z.string().startsWith('image/')})).optional(),
   artifacts: z.array(ActionArtifactRefSchema),
   observations: z.array(ActionObservationSchema),
+  operationReceipts: z.array(OperationReceiptSchema).optional(),
   data: z.unknown().optional(),
 }).strict();
 export type ActionResult = z.infer<typeof ActionResultSchema>;

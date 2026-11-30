@@ -7,6 +7,9 @@ import { join } from "node:path";
 import { applyGraphDelta, loadAuthoringState, revertToSnapshot } from "../interactive-film/authoring-store.js";
 import { loadStoryGraph } from "../interactive-film/graph-store.js";
 import { StoryGraphDeltaSchema } from "../interactive-film/delta.js";
+import { createConnectChoiceTool, createRemoveNodeTool } from "../agent/film-authoring-tools.js";
+import { withExecutionEvidence } from "../harness/execution-evidence.js";
+import { withStructuredEditReviewer, type StructuredEdit } from "../harness/structured-edit-permission.js";
 
 const emptyTitleDelta = StoryGraphDeltaSchema.parse({ worldAnchor: { storyCore: "核心A" } });
 
@@ -61,5 +64,54 @@ describe("authoring-store", () => {
     expect(graph?.variables.map(v => v.name).sort()).toEqual(["a", "b"]); // both landed, no lost update
     const state = await loadAuthoringState(root, "p");
     expect(state.rev).toBe(2); // two distinct revs, not 1
+  });
+
+  it("checks the complete change to player choices before a graph transaction and preserves authorized rewiring", async () => {
+    await saveWorkManifest(root, createWorkManifest({id: "p", title: "Glasshouse", profileId: "interactive-film", language: "en"}));
+    const initial = await applyGraphDelta({projectRoot: root, projectId: "p", delta: StoryGraphDeltaSchema.parse({
+      nodes: {upsert: [
+        {id: "hall", type: "start", sceneDesc: "A bell rings.", choices: [{id: "ring", text: "Answer", targetNodeId: "desk"}]},
+        {id: "desk", type: "ending"}, {id: "terrace", type: "ending"},
+      ]},
+    })});
+    const work = await loadWorkManifest(root, "p");
+    const original = initial.graph.nodes[0]!.choices[0]!;
+    const connect = createConnectChoiceTool(root, "p");
+    const reviewed: StructuredEdit[][] = [];
+    const run = (permitted: boolean, action: () => Promise<unknown>) =>
+      withExecutionEvidence(() => {}, () => withStructuredEditReviewer(async (source, changes) => {
+        expect(source.workId).toBe(work.id);
+        reviewed.push([...changes]);
+        return changes.map(() => ({decision: permitted ? "permitted" : "outside_scope", evidence: [{start: 0, end: 6, text: "rewire"}]}));
+      }, action), undefined, work);
+
+    await expect(run(false, () => connect.execute("rename", {nodeId: "hall", choices: [{...original, text: "Pick up"}]})))
+      .rejects.toMatchObject({code: "ARTIFACT_EDIT_NOT_AUTHORIZED"});
+    await expect(run(false, () => createRemoveNodeTool(root, "p").execute("remove", {nodeId: "desk"})))
+      .rejects.toMatchObject({code: "ARTIFACT_EDIT_NOT_AUTHORIZED"});
+    expect(await loadWorkManifest(root, "p")).toEqual(work);
+    expect((await loadAuthoringState(root, "p")).rev).toBe(initial.rev);
+    expect(reviewed.map(group => group[0]!.after)).toEqual([
+      [expect.objectContaining({id: "ring", text: "Pick up", targetNodeId: "desk"})], [],
+    ]);
+    await run(true, () => connect.execute("rewire", {nodeId: "hall", choices: [{...original, targetNodeId: "terrace"}]}));
+    expect((await loadStoryGraph(root, "p"))!.nodes[0]).toEqual({...initial.graph.nodes[0], choices: [{...original, targetNodeId: "terrace"}]});
+    expect((await loadAuthoringState(root, "p")).rev).toBe(initial.rev + 1);
+
+    const redirect = StoryGraphDeltaSchema.parse({nodes: {upsert: [initial.graph.nodes[0]]}});
+    let awaitingReview!: () => void, finishReview!: () => void;
+    const started = new Promise<void>(resolve => { awaitingReview = resolve; });
+    const resume = new Promise<void>(resolve => { finishReview = resolve; });
+    const pending = withExecutionEvidence(() => {}, () => withStructuredEditReviewer(async () => {
+      awaitingReview();
+      await resume;
+      return [{decision: "permitted", evidence: [{start: 0, end: 6, text: "rewire"}]}];
+    }, () => applyGraphDelta({projectRoot: root, projectId: "p", delta: redirect})), undefined, work);
+    await started;
+    const colleague = {...original, text: "Take the call", targetNodeId: "terrace"};
+    await connect.execute("colleague", {nodeId: "hall", choices: [colleague]});
+    finishReview();
+    await expect(pending).rejects.toMatchObject({code: "FILM_CHOICE_SOURCE_CHANGED"});
+    expect((await loadStoryGraph(root, "p"))!.nodes[0]!.choices).toEqual([colleague]);
   });
 });

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { readdir } from "node:fs/promises";
 import { renderHooksProjection } from "../state/state-projections.js";
 import { BookRulesSchema, type BookRules } from "../models/book-rules.js";
-import { FoundationDetailsToolSchema, FoundationOutlineToolSchema, FoundationCastIndexToolSchema, foundationCastDocumentsToolSchema } from "./architect-tool.js";
+import { FoundationDetailsToolSchema, FoundationOutlineToolSchema, validateFoundationSpan, renderFoundationVolumes, FoundationCastIndexToolSchema, foundationCastDocumentsToolSchema } from "./architect-tool.js";
 import type { HookRecord } from "../models/runtime-state.js";
 import { createInitialRuntimeState } from "../state/runtime-state-store.js";
 import { commitAtomicFileSet, type AtomicFileWrite } from "../utils/atomic-file-set.js";
@@ -70,10 +70,11 @@ export class ArchitectAgent extends BaseAgent {
       : `请为标题为"${book.title}"的${book.genre}作品生成完整基础设定。`;
 
     return this.generateFoundationInStages({
+      targetChapters:book.targetChapters,
       systemPrompt: langPrefix + systemPrompt + revisePrompt,
       userMessage,
       language: resolvedLanguage,
-      temperature: 0.8,
+
       onOutline: options?.onOutline,
     });
   }
@@ -221,10 +222,11 @@ ${reviseFrom.userFeedback || "（无）"}
       : `以下是《${book.title}》的已有正文资料包，请从中反向推导完整基础设定：\n\n${chaptersText}`;
 
     return this.generateFoundationInStages({
+      targetChapters:book.targetChapters,
       systemPrompt,
       userMessage,
       language: resolvedLanguage,
-      temperature: 0.5,
+
     });
   }
 
@@ -251,22 +253,23 @@ ${reviseFrom.userFeedback || "（无）"}
     });
 
     return this.generateFoundationInStages({
+      targetChapters:book.targetChapters,
       systemPrompt,
       userMessage: `请为标题为"${book.title}"的${fanficMode}模式同人小说生成基础设定。目标${book.targetChapters}章，每章${book.chapterWordCount}字。`,
       language: resolvedLanguage,
-      temperature: 0.7,
+
       onOutline: options?.onOutline,
     });
   }
 
   private async generateFoundationInStages(input: {
+    readonly targetChapters:number;
     readonly systemPrompt: string;
     readonly userMessage: string;
     readonly language: "zh" | "en";
-    readonly temperature: number;
     readonly onOutline?: (outline: { readonly storyFrame: string; readonly volumeMap: string }) => void | Promise<void>;
   }): Promise<ArchitectOutput> {
-    const { result: outline } = await this.submitStructured(
+    const { result: submitted } = await this.submitStructured(
       [
         { role: "system", content: input.systemPrompt },
         { role: "user", content: input.userMessage },
@@ -278,9 +281,14 @@ ${reviseFrom.userFeedback || "（无）"}
           ? "Submit the readable story frame and volume map."
           : "提交可读的故事框架与卷纲。",
         parameters: FoundationOutlineToolSchema,
+        validate: outline => {
+          validateFoundationSpan(outline.volumes,input.targetChapters);
+          return outline;
+        },
       },
-      { temperature: input.temperature, maxTokens: Math.min(8192, this.ctx.client.defaults.maxTokens) },
+      { maxTokens: Math.min(8192, this.ctx.client.defaults.maxTokens), recoverOutputLimit:true },
     );
+    const outline={storyFrame:submitted.storyFrame,volumeMap:renderFoundationVolumes(submitted.volumes,input.language)};
     await input.onOutline?.({
       storyFrame: outline.storyFrame.trim(),
       volumeMap: outline.volumeMap.trim(),
@@ -301,7 +309,7 @@ ${reviseFrom.userFeedback || "（无）"}
           : "提交本书规则与初始未解伏笔。数组和对象必须是工具参数的原生类型，不要放入字符串。",
         parameters: FoundationDetailsToolSchema,
       },
-      { temperature: input.temperature },
+      {},
     );
     const bookRulesData = BookRulesSchema.parse({ version: "2", ...details.bookRulesData });
     const initialHooks: HookRecord[] = details.pendingHooks.map((hook) => ({
@@ -320,16 +328,19 @@ ${reviseFrom.userFeedback || "（无）"}
       {role:"system",content:input.language==="en"
         ? "List the named people who shape the opening conflict. Submit only their names and major/minor roles. Do not expand unnamed occupational groups into invented biographies."
         : "列出影响开篇冲突的具名人物，只提交姓名和主要/次要角色级别，不把无名岗位群体扩写成虚构人物。"},
-      {role:"user",content:castContext},
+      {role:"user",content:JSON.stringify({storyFrame:outline.storyFrame,volumeMap:outline.volumeMap,bookRules:details.bookRules})},
     ],{name:"submit_foundation_cast_index",label:"Identify opening cast",description:"Submit the names and tiers of the opening cast.",parameters:FoundationCastIndexToolSchema},
-    {temperature:input.temperature,maxTokens:Math.min(2048,this.ctx.client.defaults.maxTokens)});
+    {maxTokens:Math.min(2048,this.ctx.client.defaults.maxTokens),professionalGuidance:false});
     const {result:cards} = await this.submitStructured([
+      // Character facts and author constraints may be absent from the generated
+      // outline. Keep their original authority through this writing stage.
+      {role:"system",content:input.systemPrompt},
       {role:"system",content:input.language==="en"
         ? "Create concise character cards for the named people who shape the opening conflict. Ground each card in the supplied story. Give present motive, knowledge, relationship pressure and limits in about 80–120 words; avoid repeating the plot or expanding unnamed occupational groups into full biographies."
         : "为影响开篇冲突的具名人物写简明角色卡。每人约150—250字，写清当下动机、已知信息、关系压力与能力边界，依据已给定故事，不重复整篇情节，不把无名岗位群体扩写成完整传记。"},
       {role:"user",content:castContext},
     ],{name:"submit_foundation_cast_documents",label:"Submit opening character cards",description:"Submit each character card as text in its named field.",parameters:foundationCastDocumentsToolSchema(cast.roles)},
-    {temperature:input.temperature,maxTokens:Math.min(8192,this.ctx.client.defaults.maxTokens)});
+    {maxTokens:Math.min(8192,this.ctx.client.defaults.maxTokens)});
     const roles: ArchitectRole[] = cast.roles.map((role,index)=>({tier:role.tier,name:role.name.trim(),content:cards[`role_${index+1}_content`]!.trim()}));
 
     return {

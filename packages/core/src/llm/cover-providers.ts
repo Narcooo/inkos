@@ -42,17 +42,14 @@ export function resolveCoverProviderPreset(service: string | undefined): CoverPr
 
 /** Resolve UI-qualified references only against this provider's known model IDs. */
 export function normalizeCoverModelReference(requested: string | undefined, preset: CoverProviderPreset, configured?: string): string {
-  const fallback = configured?.trim() || preset.defaultModel;
-  const value = requested?.trim();
-  if (!value) return fallback;
-  const known = new Set([fallback, ...preset.models]);
-  if (known.has(value)) return value;
-  for (const model of known) {
-    for (const label of [preset.service, preset.label]) {
-      if ([`${label} ${model}`, `${label}/${model}`, `${label} · ${model}`].includes(value)) return model;
-    }
-  }
-  return value;
+  const matches = (value:string, model:string) => [preset.service,preset.label].some(label =>
+    [`${label} ${model}`, `${label}/${model}`, `${label} · ${model}`, `${label}:${model}`].includes(value));
+  const configuredValue=configured?.trim() || preset.defaultModel;
+  const configuredId=preset.models.find(model=>matches(configuredValue,model)) ?? configuredValue;
+  const value=requested?.trim() || configuredId;
+  const known=[configuredId,...preset.models];
+  if(known.includes(value))return value;
+  return known.find(model=>matches(value,model)) ?? value;
 }
 
 export function normalizeCoverBaseUrl(value: unknown): string | undefined {

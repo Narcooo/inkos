@@ -5,19 +5,25 @@ import { expect, it } from "vitest";
 import { createInitialRuntimeState, buildRuntimeStateArtifactsFromSnapshot, saveRuntimeStateSnapshot, loadRuntimeStateSnapshot } from "../state/runtime-state-store.js";
 import { retrieveMemorySelection } from "../utils/memory-retrieval.js";
 import type { HookRecord, RuntimeStateDelta } from "../models/runtime-state.js";
-import { createSettlementToolSchema } from "../agents/settler-tool.js";
-import { Value } from "@sinclair/typebox/value";
+import { createSettlementTools } from "../agents/settler-tool.js";
 
 it("archives explicitly withdrawn premises, excludes them from future retrieval and preserves resolved history", async () => {
   const bookDir = await mkdtemp(join(tmpdir(), "inkos-withdrawn-hooks-"));
   const planned: HookRecord = { hookId: "plan", startChapter: 0, type: "promise", status: "deferred", lastAdvancedChapter: 0, expectedPayoff: "Discover the workshop prohibition", notes: "Original plan" };
   const resolved: HookRecord = { ...planned, hookId: "past", status: "resolved" };
   const active: HookRecord = { ...planned, hookId: "active", status: "open" };
-  const delta: RuntimeStateDelta = { chapter: 1, factOps: { upsert: [], expire: [] }, hookOps: { upsert: [{ ...planned, status: "superseded", notes: "Current book rules explicitly withdraw the workshop prohibition" }], mention: [], resolve: [], defer: [] }, newHookCandidates: [] };
   try {
-    const candidatesSchema = createSettlementToolSchema(false).properties.newHookCandidates;
-    expect(Value.Check(candidatesSchema, [])).toBe(true);
-    expect(Value.Check(candidatesSchema, [{ type: "promise", expectedPayoff: "New event", notes: "New plan" }])).toBe(false);
+    const settlement = createSettlementTools(new Set([planned.hookId, resolved.hookId, active.hookId]), false);
+    expect(settlement.tools.some(t=>t.name==="propose_new_hook")).toBe(false);
+    const update = settlement.tools.find(t=>t.name==="update_existing_hook")!;
+    await expect(update.execute("bad", {...planned, hookId:"unknown"})).rejects.toMatchObject({code:"STATE_HOOK_ID_UNKNOWN"});
+    const resultOfUpdate=await update.execute("withdraw", {...planned,status:"superseded",notes:"Current book rules explicitly withdraw the workshop prohibition"});
+    const receipt=resultOfUpdate.details as {changeId:number};
+    const mention=settlement.tools.find(t=>t.name==="record_hook_transition")!;
+    await mention.execute("withdrawn-mention",{hookId:active.hookId,operation:"mention"});
+    expect(()=>settlement.selectedChanges([receipt.changeId,99])).toThrowError(expect.objectContaining({code:"STATE_CHANGE_RECEIPT_UNKNOWN"}));
+    const delta:RuntimeStateDelta={chapter:1,...settlement.selectedChanges([receipt.changeId])};
+    expect(delta.hookOps.mention).toEqual([]);
     const before = await createInitialRuntimeState({ bookDir, language: "en", hooks: [planned, resolved, active] });
     const result = buildRuntimeStateArtifactsFromSnapshot({ snapshot: before, delta, language: "en" });
     await saveRuntimeStateSnapshot(bookDir, result.snapshot);

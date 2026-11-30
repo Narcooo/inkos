@@ -1,8 +1,13 @@
+import {resolveCoverDrawingMethod} from '../pipeline/short-cover-description.js';
+import {createSourceBindingCheck,type CheckCreationSources} from './creation-source-binding.js';
+import { authorStructuredEditReviewer, withStructuredEditReviewer } from "../harness/structured-edit-permission.js";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { actionFailureFacts } from "../harness/action-observation.js";
 import { Agent } from "@mariozechner/pi-agent-core";
 import { preserveToolArgumentTypes } from "./tool-arguments.js";
 import { createTurnCompletionTool, TurnArtifactDeliveries, TURN_COMPLETION_GUIDANCE, TURN_COMPLETION_TOOL, type TurnCompletion } from "./turn-completion.js";
+import {RequestDeliveryLedger,interpretDeliveryRequirements,createDeliveryRequirementsTool,REQUEST_DELIVERY_TOOL,type RequestDeliveryState} from './request-delivery.js';
 import type { AgentEvent, AgentMessage } from "@mariozechner/pi-agent-core";
 import { getModel, getEnvApiKey, createAssistantMessageEventStream } from "@mariozechner/pi-ai";
 import type {
@@ -16,6 +21,7 @@ import type {
   ToolResultMessage,
 } from "@mariozechner/pi-ai";
 import type { PipelineRunner } from "../pipeline/runner.js";
+import {inspectMatchingShortRevision} from "../pipeline/short-fiction-runner.js";
 import {
   CreativeEpisodeStore,
   CreativeHarnessRuntime,
@@ -47,7 +53,7 @@ import type { TranscriptEvent, TranscriptRole } from "../interaction/session-tra
 import type { PlayMode, SessionKind } from "../interaction/session.js";
 import type { BookSession } from "../interaction/session.js";
 import { transitionSessionToWork } from "../interaction/book-session-store.js";
-import type { ActionPayload, ActionSource, RequestedIntent } from "../interaction/action-envelope.js";
+import { samePlayChoice, type ActionPayload, type ActionSource, type RequestedIntent } from "../interaction/action-envelope.js";
 import type { ContextCompressionCallback } from "../models/context-compression.js";
 import {
   applyRequiredProfileSkills,
@@ -66,11 +72,14 @@ import {
   sanitizeSkillTurnMessage,
   type ActivatedSkillGuidance,
 } from "./skill-tool.js";
-import { withExecutionEvidence } from "../harness/execution-evidence.js";
+import {previousDeliveryArchive} from "./archive-continuation.js";
+import {existingSalesSource} from "../harness/package-field-edits.js";
+import { recordExecutionEvidence, withExecutionEvidence } from "../harness/execution-evidence.js";
 import { opaqueConversationId, runWithAgentTrajectory } from "../llm/agent-trajectory.js";
 import { guardedPiNonStreaming, guardedPiStream } from "./pi-stream.js";
 import { splitTextByEstimatedTokens } from "../llm/semantic-input.js";
 import { estimateTextTokens } from "../llm/provider.js";
+import { recoverInterruptedActionResults } from "./interrupted-request.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -89,6 +98,11 @@ export interface AgentSessionConfig {
   workId?: string | null;
   /** Original request's Work revision inventory, retained by a trusted retry host. */
   baselineWork?: WorkManifest | null;
+  /** Set by a trusted host for an explicit retry of an interrupted submission. */
+  recoverIncompleteRequest?: boolean;
+  /** Host-owned state from this exact failed request, never client-supplied scope. */
+  deliveryState?: RequestDeliveryState;
+  onDeliveryStateChange?: (state:RequestDeliveryState)=>Promise<void>;
   /** Play interaction mode chosen by the player at launch (guided = choice-only, open = free text). */
   playMode?: PlayMode;
   /** Where this turn came from. Button/slash turns can execute confirmed production actions. */
@@ -160,6 +174,8 @@ export interface AgentSessionConfig {
 export interface AgentSessionResult {
   /** Explicit main-agent outcome; independent of model transport completion. */
   completion?: TurnCompletion;
+  /** Action failure history for the episode that explicitly reported a blocker. */
+  blockedEpisode?: ReturnType<CreativeEpisodeStore["actionFailureHistory"]>;
   /** Host-owned transition after a creation action; consumed before returning to the surface. */
   workTransition?: AgentWorkTransition;
   /** Extracted text from the final assistant message. */
@@ -168,6 +184,7 @@ export interface AgentSessionResult {
   messages: AgentMessage[];
   /** Upstream model error surfaced by pi-agent-core, if the final assistant turn failed. */
   errorMessage?: string;
+  errorCode?: string;
   /** Profile that governed this turn. */
   profileId: string;
   /** Work bound to this turn, if any. */
@@ -197,6 +214,10 @@ interface CachedAgent {
   hasDelivery: boolean;
   deliveryFailed: boolean;
   artifactDeliveries: TurnArtifactDeliveries;
+  requestDelivery: RequestDeliveryLedger;
+  persistDelivery: ()=>Promise<void>;
+  checkCreationSources: CheckCreationSources;
+  ensureDelivery: (signal?:AbortSignal, finishing?:boolean)=>Promise<void>;
   pendingWorkTransition?: AgentWorkTransition;
   completedPlayScene?: string;
   agent: Agent;
@@ -558,6 +579,45 @@ const ZERO_PI_USAGE: AssistantMessage["usage"] = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
+/** Run a host-selected tool through the registered capability and normal chat event stream. */
+async function executeSelectedSessionAction(
+  agent: Agent, model: Model<Api>, capabilityId: string, actionId: string, args: Record<string, string>,
+  instruction: string, signal: AbortSignal | undefined, publish: (event: AgentEvent) => Promise<void>,
+) {
+  const toolName = capabilityToolName(capabilityId, actionId);
+  const tool = agent.state.tools.find(candidate => candidate.name === toolName);
+  if (!tool) throw Object.assign(new Error("The selected action is unavailable in the current Work."), { code: "SESSION_ACTION_UNAVAILABLE" });
+  const toolCallId = randomUUID();
+  const append = async (message: Message) => {
+    agent.state.messages.push(message);
+    await publish({ type: "message_end", message });
+  };
+  await append({ role: "user", content: instruction, timestamp: Date.now() });
+  await append({
+    role: "assistant", api: model.api, provider: "inkos", model: "studio-action", usage: ZERO_PI_USAGE,
+    stopReason: "toolUse", timestamp: Date.now(), content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: args }],
+  });
+  await publish({ type: "tool_execution_start", toolName, toolCallId, args });
+  const finish = async (result: Awaited<ReturnType<typeof tool.execute>>, isError: boolean) => {
+    await publish({ type: "tool_execution_end", toolName, toolCallId, result, isError });
+    await append({ role: "toolResult", toolName, toolCallId, ...result, isError, timestamp: Date.now() });
+  };
+  let result: Awaited<ReturnType<typeof tool.execute>>;
+  try {
+    result = await tool.execute(toolCallId, args, signal, partialResult =>
+      publish({ type: "tool_execution_update", toolName, toolCallId, args, partialResult }));
+  } catch (error) {
+    const failure = actionFailureFacts(error);
+    try {
+      await finish({ content: [{type:"text", text:failure.message}], details:failure }, true);
+    } catch (recordError) {
+      throw new AggregateError([error, recordError], "Selected action failed and its result could not be recorded.");
+    }
+    throw error;
+  }
+  await finish(result, false);
+}
+
 function resumedActionMessages(
   model: Model<Api>,
   action: NonNullable<AgentSessionConfig["resumeAction"]>,
@@ -754,13 +814,60 @@ export async function runAgentSession(
   userMessage: string,
 ): Promise<AgentSessionResult> {
   return runInAgentSessionQueue(config.projectRoot, config.sessionId, async () => {
+    const attachmentBlock = buildAttachmentUserBlock(config.attachments, config.language);
+    const transcriptInput = attachmentBlock ? `${userMessage}${attachmentBlock}` : userMessage;
+    let savedDelivery=config.deliveryState;
+    if(!savedDelivery){
+      const history=await readTranscriptEvents(config.projectRoot,config.sessionId);
+      const latest=[...history].reverse().find(event=>event.type==='request_started');
+      if(latest?.type==='request_started'&&latest.input===transcriptInput && samePlayChoice(latest.playChoice, config.actionPayload?.playChoice)
+        &&(config.recoverIncompleteRequest||!history.some(event=>event.type==='request_committed'&&event.requestId===latest.requestId))){
+        const recorded=[...history].reverse().find(event=>event.type==='request_delivery'&&event.requestId===latest.requestId);
+        if(recorded?.type==='request_delivery')savedDelivery=recorded.state;
+      }
+    }
+    const delivery=new RequestDeliveryLedger(config.resumeAction&&savedDelivery?savedDelivery.authorRequest:userMessage,savedDelivery);
+    if (savedDelivery && config.baselineWork) delivery.reopenCheckpointBindings(config.baselineWork);
+    const artifacts=new TurnArtifactDeliveries();
+    const recovery = config.recoverIncompleteRequest && !config.actionPayload?.playChoice
+      ? await recoverInterruptedActionResults(config.projectRoot, config.sessionId, transcriptInput, config.sessionKind)
+      : {completed:[], partial:[]};
+    for (const action of recovery.completed) {
+      artifacts.observe(action.result, action.parameters);
+      await delivery.record(config.projectRoot, action.result.operationReceipts ?? [], action.result.artifacts);
+    }
+    // Current outputs attest only the individual edits. A partially superseded
+    // operation supplies neither a completion receipt nor a replay action.
+    for (const action of recovery.partial) {
+      await delivery.record(config.projectRoot, [], action.current);
+    }
+    const latestRecovered = recovery.completed.at(-1);
     let currentConfig = config;
+    if (latestRecovered || recovery.partial.length) {
+      currentConfig = {
+        ...config,
+        ...(latestRecovered && !config.resumeAction ? {resumeAction:{
+          replayOnly:true, toolCallId:`recovered-operation-${randomUUID()}`,
+          capabilityId:latestRecovered.toolName.split('__')[0]!,
+          actionId:latestRecovered.toolName.split('__')[1]!,
+          parameters:latestRecovered.parameters as Record<string,unknown>,
+          result:latestRecovered.result,
+        }} : {}),
+        backgroundTaskContext: [config.backgroundTaskContext,
+          "This submission resumes an interrupted request. Recovered operations have verified outputs. Compare their versioned receipts with the author's request and current Work. When an operation already covers the intended edition, bind its sources to the outstanding steps with bind_delivery_sources and check completion. Reperform an operation if the scope or edition differs.",
+          JSON.stringify({recoveredOperations:recovery.completed.map(({toolName,result}) => ({
+            tool:toolName, outputs:result.artifacts, ...(result.operationReceipts?.length ? {receipts:result.operationReceipts} : {}),
+          })), partialOutputChecks:recovery.partial}),
+          "Continue only unfinished requested work.",
+        ].filter(Boolean).join('\n\n'),
+      };
+    }
     const visited = new Set<string>();
-    let result = await runAgentSessionUnlocked(currentConfig, userMessage);
+    let result = await runAgentSessionUnlocked(currentConfig, userMessage, delivery, artifacts);
     while (result.workTransition && !result.errorMessage) {
       const transition = result.workTransition;
       const scene = completedInteractiveScene(transition.action.capabilityId, transition.action.result);
-      if (scene !== undefined) {
+      if (scene !== undefined && delivery.declared && !delivery.hasRequirements) {
         removeCachedAgent(agentCacheKey(config.projectRoot, config.sessionId));
         return {...result,workTransition:undefined,workId:transition.work.id,profileId:transition.work.profileId,responseText:scene};
       }
@@ -769,6 +876,7 @@ export async function runAgentSession(
       removeCachedAgent(agentCacheKey(config.projectRoot, config.sessionId));
       currentConfig = {
         ...currentConfig,
+        baselineWork: currentConfig.baselineWork === undefined ? null : currentConfig.baselineWork,
         workId: transition.work.id,
         profileId: transition.work.profileId,
         bookId: transition.work.profileId === "longform-novel" ? transition.work.id : null,
@@ -776,7 +884,7 @@ export async function runAgentSession(
         proposalAction: undefined, actionPayload: undefined,
         resumeAction: transition.action,
       };
-      result = await runAgentSessionUnlocked(currentConfig, userMessage);
+      result = await runAgentSessionUnlocked(currentConfig, userMessage,delivery,artifacts);
     }
     return result;
   });
@@ -813,9 +921,15 @@ function currentTurnCompletion(cached: CachedAgent): TurnCompletion | undefined 
   return cached.turnCompletion;
 }
 
+function canCompletePlayScene(cached:CachedAgent|undefined|null):cached is CachedAgent&{completedPlayScene:string}{
+  return !!cached&&cached.completedPlayScene!==undefined&&cached.requestDelivery.declared&&!cached.requestDelivery.hasRequirements;
+}
+
 async function runAgentSessionUnlocked(
   config: AgentSessionConfig,
   userMessage: string,
+  requestDelivery:RequestDeliveryLedger,
+  artifactDeliveries:TurnArtifactDeliveries,
 ): Promise<AgentSessionResult> {
   const { sessionId, language, pipeline, projectRoot, onEvent, onContextCompression } = config;
   // Normalize at the entry point so downstream comparisons, closures, and
@@ -859,8 +973,13 @@ async function runAgentSessionUnlocked(
   const skillResolutionKey=skillResolutionCacheKey(effectiveSkillResolution)+JSON.stringify(profile);
   const playWorldId = profile.capabilityIds.includes("interactive-world") ? (workId ?? sessionId) : null;
   const playWorldExists = playWorldId
-    ? Boolean(await new PlayStore(projectRoot).loadWorld(playWorldId))
+    ? await new PlayStore(projectRoot).hasPlayableOpening(playWorldId, "main")
     : false;
+  const playChoice = actionPayload?.playChoice;
+  if (playChoice && (actionSource !== "button" || !work || !playWorldId || requestedIntent
+      || Object.keys(actionPayload).length !== 1 || config.attachments?.length || config.resumeAction)) {
+    throw Object.assign(new Error("A scene choice requires a button bound to one playable Work."), { code: "PLAY_CHOICE_SCOPE_INVALID" });
+  }
   const cacheKey = agentCacheKey(projectRoot, sessionId);
 
   // ----- Resolve or create Agent -----
@@ -917,14 +1036,7 @@ async function runAgentSessionUnlocked(
 
   if (!cached) {
     const restoredHistory = await restoreAgentMessagesFromTranscript(projectRoot, sessionId, sessionKind);
-    const restoredMessages = adaptRestoredAgentMessagesForModel(restoredHistory, model);
-    const restoredSystemContext = restoredMessages.flatMap((message) => {
-      const raw = message as unknown as { readonly role?: unknown; readonly content?: unknown };
-      return raw.role === "system" && typeof raw.content === "string" ? [raw.content] : [];
-    });
-    const initialAgentMessages = restoredMessages.filter((message) => (
-      (message as unknown as { readonly role?: unknown }).role !== "system"
-    ));
+    const initialAgentMessages = adaptRestoredAgentMessagesForModel(restoredHistory, model);
     const turnSkills = new Map<string, ActivatedSkillGuidance>(
       effectiveSkillResolution.usedSkills.map((skill) => [skill.id, { skill, resources: [] }]),
     );
@@ -945,7 +1057,12 @@ async function runAgentSessionUnlocked(
           onActivate: (activation) => turnSkills.set(activation.skill.id, activation),
         })
       : undefined;
+    const coverDrawingMethod=work && profile.capabilityIds.includes("visual")
+      ? await resolveCoverDrawingMethod(projectRoot,skillResolution.disabledSkillIds.includes("inkos-story-cover")) : undefined;
     const capabilities = createProductionCapabilityRegistry({
+      coverDrawingMethod,
+      requiredStorySourceQuote: () => cached!.requestDelivery.coverStorySourceQuote,
+      checkCreationSources:(target,refs,signal)=>cached!.checkCreationSources(target,refs,signal),
       confirmedCreation: isHostConfirmedAction(actionSource, requestedIntent),
       pipeline,
       projectRoot,
@@ -989,6 +1106,11 @@ async function runAgentSessionUnlocked(
       registry: capabilities,
       profile,
       includeAction: (capabilityId, action) => {
+        // Author-driven changes use the scoped revision action. The raw commit
+        // primitive remains available to explicit callers and domain tools.
+        const rawCommit = capabilityId === "workspace" && action.id === "replace_work_artifact"
+          || capabilityId === "longform" && ["patch_chapter_text", "replace_chapter_text"].includes(action.id);
+        if (rawCommit && !(confirmedCapabilityAction?.capabilityId === capabilityId && confirmedCapabilityAction.actionId === action.id)) return false;
         if (confirmedCapabilityAction) {
           return capabilityId === confirmedCapabilityAction.capabilityId && action.id === confirmedCapabilityAction.actionId;
         }
@@ -1007,7 +1129,16 @@ async function runAgentSessionUnlocked(
         });
         cached.activeActions++;
         try {
+          if(capabilities.resolve(capabilityId,actionId).action.risk!=='read')await cached.ensureDelivery(signal);
+          if(capabilityId==="workspace" && actionId==="export_work_package")await cached.requestDelivery.requireArchiveSelection(projectRoot,cached.workId,parameters);
+          const draftSources=capabilities.resolve(capabilityId,actionId).action.draftSourcePaths;
+          if(draftSources?.length&&cached.workId){
+            try{await cached.requestDelivery.requireBeforeDraft(projectRoot,cached.workId,draftSources);}
+            finally{await cached.persistDelivery();}
+          }
+          await cached.artifactDeliveries.requireOperations(projectRoot, cached.workId, capabilityId, actionId, parameters);
           const result = await cached.harnessRuntime.executeAction({
+            fieldScope:cached.requestDelivery.fieldScope,
             handle,
             capabilityId,
             actionId,
@@ -1017,13 +1148,17 @@ async function runAgentSessionUnlocked(
             signal,
             onUpdate,
           });
-          if (result.artifacts.length > 0 || capabilities.resolve(capabilityId, actionId).action.risk !== "read") {
+          const isWrite = capabilities.resolve(capabilityId, actionId).action.risk !== "read";
+          if (result.artifacts.length > 0 || isWrite) {
             cached.hasDelivery = true;
             cached.deliveryFailed = false;
           }
           cached.artifactDeliveries.observe(result, parameters);
+          const written = isWrite && result.status === "success" ? result.artifacts : [];
+          if(await cached.requestDelivery.record(projectRoot,result.operationReceipts??[],written))await cached.persistDelivery();
           cached.completedPlayScene = completedInteractiveScene(capabilityId, result) ?? cached.completedPlayScene;
-          if (result.status === "success" && WORK_CREATION_ACTIONS.has(actionId)) {
+          const bindsRecoveredWork = !cached.workId && capabilities.resolve(capabilityId, actionId).action.risk !== "read";
+          if (result.status === "success" && (WORK_CREATION_ACTIONS.has(actionId) || bindsRecoveredWork)) {
             const ids = new Set(result.artifacts.map(artifact => artifact.workId));
             const data = result.data && typeof result.data === "object" ? result.data as Record<string, unknown> : undefined;
             const createdId = typeof data?.workId === "string" ? data.workId : ids.size === 1 ? [...ids][0] : undefined;
@@ -1069,20 +1204,27 @@ async function runAgentSessionUnlocked(
         : {}),
       ...(config.resumeAction ? { resumeAfterAction: true } : {}),
     });
-    const restoredContextBlock = restoredSystemContext.length > 0
-      ? `\n\n## Restored committed context\n${restoredSystemContext.join("\n\n")}`
-      : "";
     const agent = new Agent({
       beforeToolCall: preserveToolArgumentTypes,
+      toolExecution: 'sequential',
       initialState: {
         model,
-        systemPrompt: [baseSystemPrompt, TURN_COMPLETION_GUIDANCE, restoredContextBlock, config.backgroundTaskContext]
+        systemPrompt: [baseSystemPrompt, TURN_COMPLETION_GUIDANCE, config.backgroundTaskContext]
           .filter(Boolean)
           .join("\n\n"),
-        tools: [...visibleTools, createTurnCompletionTool({
+        tools: [...visibleTools,createDeliveryRequirementsTool({root:projectRoot,
+          planSources:()=>({workId:cached!.workId,paths:capabilities.list().filter(cap=>profile.capabilityIds.includes(cap.id)).flatMap(cap=>cap.actions.flatMap(action=>action.draftSourcePaths??[]))}),
+          ledger:()=>cached!.requestDelivery,ensure:signal=>cached!.ensureDelivery(signal),save:()=>cached!.persistDelivery()}), createTurnCompletionTool({
           state: () => cached ?? { activeActions: 0, hasDelivery: false, deliveryFailed: false },
           complete: result => { if (!cached) throw new Error("Session unavailable"); cached.turnCompletion = result; },
-          validateDelivery: () => cached!.artifactDeliveries.validate(projectRoot),
+          checkPartialExports:()=>cached!.requestDelivery.checkPartialExports(projectRoot),
+          qualityFindings:()=>cached!.artifactDeliveries.qualityFindings(projectRoot),
+          language,
+          validateDelivery: async signal => {
+            await cached!.ensureDelivery(signal,true);
+            await cached!.artifactDeliveries.validate(projectRoot,cached!.requestDelivery.requiresCover,cached!.workId);
+            await cached!.requestDelivery.validate(projectRoot);
+          },
         })],
         messages: initialAgentMessages,
       },
@@ -1090,6 +1232,7 @@ async function runAgentSessionUnlocked(
         projectRoot,
         work,
         profile,
+        requestDelivery:()=>{const {declared,coverQuote,steps,receipts,requestedEdits}=cached!.requestDelivery.snapshot();return{declared,coverQuote,steps,receipts,requestedEdits};},
         budgetTokens: agentContextBudget(model),
         semanticCompiler: async (request) => ({
           content: await compileHarnessContextText({
@@ -1130,11 +1273,12 @@ async function runAgentSessionUnlocked(
         // Pi snapshots its tool table per run. Resume with the new Work's actual
         // Profile before another model call, rather than continuing with stale tools.
         if (cached?.pendingWorkTransition) return stopForWorkTransition(streamModel);
-        if (cached?.completedPlayScene !== undefined) return stopForWorkTransition(streamModel);
+        if (canCompletePlayScene(cached)) return stopForWorkTransition(streamModel);
         if (cached?.turnCompletion) return stopForWorkTransition(streamModel);
         const streamOptions = {
           ...options,
           maxTokens: agentOutputBudget(streamModel),
+          recoverCoordinatorLimit:true,
           toolChoice: "required" as const,
         };
         return config.stream === false
@@ -1152,6 +1296,10 @@ async function runAgentSessionUnlocked(
       hasDelivery: false,
       deliveryFailed: false,
       artifactDeliveries: new TurnArtifactDeliveries(),
+      requestDelivery,
+      ensureDelivery:async()=>{},
+      checkCreationSources:async()=>{throw Object.assign(new Error("No active source-binding request."),{code:"CREATION_BINDING_CONTEXT_REQUIRED"});},
+      persistDelivery:async()=>{await config.onDeliveryStateChange?.(requestDelivery.snapshot());},
       agent,
       sessionId,
       projectRoot,
@@ -1200,6 +1348,7 @@ async function runAgentSessionUnlocked(
   let parentUuid: string | null = null;
   let piTurnIndex = 0;
   let lastAssistantUuid: string | null = null;
+  const persistedToolResults = new Map<string, Promise<unknown>>();
   let skillTurnActive = cached.turnSkills.size > 0;
 
   // ----- Prepare transcript persistence -----
@@ -1216,6 +1365,7 @@ async function runAgentSessionUnlocked(
     profileId: cached.profileId,
     workId: cached.workId,
     input: promptMessage,
+    ...(playChoice ? { playChoice } : {}),
   }));
   if (config.resumeAction) {
     if (promptMessage.trim()) {
@@ -1278,8 +1428,45 @@ async function runAgentSessionUnlocked(
   cached.turnCompletion = undefined;
   cached.hasDelivery = config.resumeAction?.result.status === "success";
   cached.deliveryFailed = false;
-  cached.artifactDeliveries = new TurnArtifactDeliveries();
+  cached.artifactDeliveries = artifactDeliveries;
+  cached.requestDelivery = requestDelivery;
+  cached.persistDelivery = async()=>{
+    const state=requestDelivery.snapshot();
+    await appendAgentTranscriptEvent(projectRoot,sessionId,seq=>({type:'request_delivery',version:1,sessionId,requestId,seq,timestamp:Date.now(),state}));
+    await config.onDeliveryStateChange?.(state);
+  };
+  const requestClient = {
+    provider: model.api === 'anthropic-messages' ? 'anthropic' as const : 'openai' as const,
+    apiFormat: model.api === 'anthropic-messages' ? 'anthropic' as const : model.api === 'openai-responses' ? 'responses' as const : 'chat' as const,
+    stream: config.stream ?? true, proxyUrl: config.proxyUrl, _piModel: model, _apiKey: config.apiKey ?? getEnvApiKey(model.provider),
+    defaults: { maxTokens: model.maxTokens, thinkingBudget: 0, extra: {} },
+  };
+  let interpretation:Promise<void>|undefined;
+  const reviewWork=episodeHandle.baselineWork;
+  const packageSource=existingSalesSource(reviewWork);
+  const priorArchive=previousDeliveryArchive(episodeHandle.baselineWork);
+  cached.ensureDelivery=async(signal,finishing)=>{
+    if (playChoice) {
+      // A native choice authorizes exactly the selected in-world action.
+      requestDelivery.initialize({requestedEdits:[], currentReviewSubjects:[], coverStorySourceQuote:null, reviewQuote:null, exportQuote:null});
+      await cached!.persistDelivery();
+      return;
+    }
+    if(finishing && cached!.workId)await requestDelivery.checkChapterProduction(projectRoot,cached!.workId,reviewWork ?? undefined,requestClient,cached!.persistDelivery,signal);
+    const needsInterpretation=!requestDelivery.editsChecked || !requestDelivery.interpretationComplete || requestDelivery.coverStorySourceQuote === undefined || Boolean(packageSource && requestDelivery.fieldScope?.separateCoverBriefQuote===undefined) || Boolean(reviewWork && !requestDelivery.currentReviewsChecked);
+    if(!needsInterpretation && !requestDelivery.hasDisputedFieldPermissions && (!priorArchive || !requestDelivery.requestsExport || requestDelivery.archiveContinuation))return;
+    interpretation??=(async()=>{
+      if(needsInterpretation)requestDelivery.initialize(await interpretDeliveryRequirements(requestClient,requestDelivery.snapshot().authorRequest,signal,packageSource,reviewWork?{root:projectRoot,work:reviewWork}:undefined));
+      await requestDelivery.resolveFieldPermissions(requestClient,signal);
+      if(priorArchive)await requestDelivery.bindExistingArchive(projectRoot,requestClient,priorArchive,signal);
+      await cached!.persistDelivery();
+    })().finally(()=>{interpretation=undefined;});
+    await interpretation;
+  };
+  cached.checkCreationSources = createSourceBindingCheck(projectRoot, requestClient, requestDelivery, cached.persistDelivery);
   if (config.resumeAction) cached.artifactDeliveries.observe(config.resumeAction.result, config.resumeAction.parameters);
+  if (config.resumeAction) await requestDelivery.record(projectRoot,config.resumeAction.result.operationReceipts??[],config.resumeAction.result.status==="success"?config.resumeAction.result.artifacts:[]);
+  await cached.persistDelivery();
   let episodeFinished = false;
   const finishEpisode = (status: "completed" | "failed" | "cancelled") => {
     if (episodeFinished) return;
@@ -1293,6 +1480,18 @@ async function runAgentSessionUnlocked(
       piTurnIndex += 1;
       return;
     }
+    if (event.type === "tool_execution_end") {
+      // A completed mutation is already real even if the process exits before
+      // the SDK emits message_end. Persist its result before publishing the
+      // completion event so retry can recover it from the canonical transcript.
+      const result = event.result as { content?: ToolResultMessage["content"]; details?: unknown } | undefined;
+      if (Array.isArray(result?.content)) await persistAgentEvent({
+        type: "message_end",
+        message: { role: "toolResult", toolCallId: event.toolCallId, toolName: event.toolName,
+          content: result.content, details: result.details, isError: event.isError, timestamp: Date.now() },
+      });
+      return;
+    }
     if (event.type !== "message_end") return;
 
     const role = transcriptRoleForMessage(event.message);
@@ -1300,21 +1499,31 @@ async function runAgentSessionUnlocked(
 
     if (assistantInvokesSkill(event.message)) skillTurnActive = true;
     const persistedMessage = sanitizeSkillTurnMessage(event.message, skillTurnActive);
+    const controlCalls=role==='assistant'?(event.message as AssistantMessage).content.filter(part=>part.type==='toolCall'):[];
     const controlMessage = role === "assistant"
-      ? (event.message as AssistantMessage).content.some(part => part.type === "toolCall" && part.name === TURN_COMPLETION_TOOL)
-      : role === "toolResult" && (event.message as ToolResultMessage).toolName === TURN_COMPLETION_TOOL;
+      ? controlCalls.length>0&&controlCalls.every(part=>part.type==='toolCall'&&[TURN_COMPLETION_TOOL,REQUEST_DELIVERY_TOOL].includes(part.name))
+      : role === "toolResult" && [TURN_COMPLETION_TOOL,REQUEST_DELIVERY_TOOL].includes((event.message as ToolResultMessage).toolName);
     const completion = role === "assistant" && cached?.turnCompletion
       && (event.message as AssistantMessage).content.length === 0 ? cached.turnCompletion : undefined;
     const uuid = randomUUID();
     const isToolResult = role === "toolResult";
     const toolCallId = toolCallIdForMessage(event.message);
-    await appendAgentTranscriptEvent(projectRoot, sessionId, (seq) => ({
+    const sourceAssistantUuid = lastAssistantUuid;
+    const previousParentUuid = isToolResult && sourceAssistantUuid ? sourceAssistantUuid : parentUuid;
+    const toolResultKey = isToolResult ? JSON.stringify([sourceAssistantUuid, toolCallId]) : undefined;
+    const pendingResult = toolResultKey && persistedToolResults.get(toolResultKey);
+    if (pendingResult) { await pendingResult; return; }
+    // Capture ancestry before async appends. Parallel tool results and reused
+    // provider call IDs must still belong to their own assistant message.
+    if (role === "assistant") lastAssistantUuid = uuid;
+    parentUuid = uuid;
+    const persistence = appendAgentTranscriptEvent(projectRoot, sessionId, (seq) => ({
       type: "message",
       version: 1,
       sessionId,
       requestId,
       uuid,
-      parentUuid: isToolResult && lastAssistantUuid ? lastAssistantUuid : parentUuid,
+      parentUuid: previousParentUuid,
       seq,
       role,
       ...(controlMessage ? { visibility: "model" as const } : {}),
@@ -1322,8 +1531,8 @@ async function runAgentSessionUnlocked(
       timestamp: messageTimestamp(event.message),
       piTurnIndex,
       ...(toolCallId ? { toolCallId } : {}),
-      ...(isToolResult && lastAssistantUuid
-        ? { sourceToolAssistantUuid: lastAssistantUuid }
+      ...(isToolResult && sourceAssistantUuid
+        ? { sourceToolAssistantUuid: sourceAssistantUuid }
         : {}),
       ...(role === "user" && config.attachments?.length ? { display: { userInput: {
         text: userMessage, language: language === "en" ? "en" as const : "zh" as const,
@@ -1331,22 +1540,25 @@ async function runAgentSessionUnlocked(
       } } } : {}),
       message: persistedMessage,
     }));
-
-    if (role === "assistant") lastAssistantUuid = uuid;
-    parentUuid = uuid;
+    if (toolResultKey) persistedToolResults.set(toolResultKey, persistence);
+    await persistence;
   };
 
   // ----- Subscribe to events (transcript persistence + SSE forwarding) -----
-  const unsubscribe = agent.subscribe(async (event: AgentEvent) => {
+  const publishEvent = async (event: AgentEvent) => {
     await persistAgentEvent(event);
     if ((event.type === "tool_execution_start" || event.type === "tool_execution_end" || event.type === "tool_execution_update")
-      && event.toolName === TURN_COMPLETION_TOOL) return;
+      && [TURN_COMPLETION_TOOL,REQUEST_DELIVERY_TOOL].includes(event.toolName)) return;
     onEvent?.(event);
-  });
+  };
+  const unsubscribe = agent.subscribe(publishEvent);
 
   // ----- Execute the turn -----
   let finalAssistant: AssistantMessage | undefined;
+  let blockedEpisode: AgentSessionResult["blockedEpisode"];
   let errorMessage: string | undefined;
+  let errorCode:string|undefined;
+  const originalSystemPrompt=agent.state.systemPrompt;
   const turnMessageStartIndex = agent.state.messages.length;
   const abortContainingWorkflow = () => agent.abort();
   config.signal?.addEventListener("abort", abortContainingWorkflow, { once: true });
@@ -1359,7 +1571,22 @@ async function runAgentSessionUnlocked(
       conversationId: opaqueConversationId(sessionId),
       runId: requestId,
       agentRole: "main",
-    }, async () => {
+    }, () => withStructuredEditReviewer(authorStructuredEditReviewer(requestClient, userMessage, config.signal), async () => {
+      if (playChoice) {
+        await executeSelectedSessionAction(agent, model, "interactive-world", "play_step", { input: userMessage }, userMessage, config.signal, publishEvent);
+        return;
+      }
+      if(config.recoverIncompleteRequest && work && !suppressProductionTools && profile.capabilityIds.includes("short-fiction")){
+        const pending=await inspectMatchingShortRevision(projectRoot,work.id,userMessage,cached!.episodeStore);
+        if(pending){
+          const guidance="parameters" in pending
+            ? "At the start of this retry a saved operation matches the author request, Work, source and failure receipt. Use its action and parameters to continue. Its next result supersedes this snapshot."
+            : "A saved operation cannot currently be resumed directly. Use its status to decide how to continue.";
+          const observation={kind:"pending_work_operation",...pending};
+          recordExecutionEvidence("work-operation-observed",observation);
+          agent.state.systemPrompt=[originalSystemPrompt,guidance,JSON.stringify(observation)].join("\n\n");
+        }
+      }
       if (config.resumeAction) {
         await agent.continue();
       } else if (promptImages.length > 0) {
@@ -1367,7 +1594,7 @@ async function runAgentSessionUnlocked(
       } else {
         await agent.prompt(promptMessage);
       }
-    }));
+    })));
 
     config.signal?.throwIfAborted();
     finalAssistant = lastAssistantMessage(agent.state.messages);
@@ -1379,13 +1606,17 @@ async function runAgentSessionUnlocked(
     ));
     const turnAborted = finalAssistant?.stopReason === "aborted";
     const completion = currentTurnCompletion(cached);
+    if (completion?.status === "blocked") {
+      blockedEpisode = cached.episodeStore.actionFailureHistory(episodeHandle.episode.id);
+    }
     const turnMessages = agent.state.messages.slice(turnMessageStartIndex);
     errorMessage = assistantErrorMessage(finalAssistant)
       ?? (turnAborted ? "Agent turn aborted." : undefined)
-      ?? (!cached.pendingWorkTransition && cached.completedPlayScene === undefined && !completion
+      ?? (!cached.pendingWorkTransition && !canCompletePlayScene(cached) && !completion
         ? "Agent ended without an explicit completion result." : undefined)
       ?? (!turnHasObservableOutcome(turnMessages) ? "Agent returned no text or tool result." : undefined);
     if (errorMessage) {
+      if(finalAssistant && "errorCode" in finalAssistant && typeof finalAssistant.errorCode==="string")errorCode=finalAssistant.errorCode;
       const failedError = errorMessage;
       await appendAgentTranscriptEvent(projectRoot, sessionId, (seq) => ({
         type: "request_failed",
@@ -1395,6 +1626,7 @@ async function runAgentSessionUnlocked(
         seq,
         timestamp: Date.now(),
         error: failedError,
+        ...(errorCode?{errorCode}:{}),
       }));
       finishEpisode(turnAborted ? "cancelled" : "failed");
       removeCachedAgent(cacheKey);
@@ -1419,11 +1651,13 @@ async function runAgentSessionUnlocked(
       seq,
       timestamp: Date.now(),
       error: error instanceof Error ? error.message : String(error),
+      ...(error instanceof Error && "code" in error && typeof error.code === "string" ? { errorCode: error.code } : {}),
     }));
     finishEpisode(isAbortLike(error) ? "cancelled" : "failed");
     removeCachedAgent(cacheKey);
     throw error;
   } finally {
+    agent.state.systemPrompt=originalSystemPrompt;
     config.signal?.removeEventListener("abort", abortContainingWorkflow);
     cached.currentEpisode = null;
     unsubscribe();
@@ -1432,11 +1666,11 @@ async function runAgentSessionUnlocked(
   // ----- Extract result -----
   const allMessages = agent.state.messages;
   finalAssistant ??= lastAssistantMessage(allMessages);
-  const completion = cached.completedPlayScene !== undefined
+  const completion = canCompletePlayScene(cached)
     ? { status: "delivered" as const, message: cached.completedPlayScene }
     : currentTurnCompletion(cached);
   errorMessage ??= assistantErrorMessage(finalAssistant);
-  const responseText = errorMessage ? "" : cached.completedPlayScene ?? completion?.message ?? (finalAssistant ? extractTextFromAssistant(finalAssistant) : "");
+  const responseText = errorMessage ? "" : (canCompletePlayScene(cached)?cached.completedPlayScene:undefined) ?? completion?.message ?? (finalAssistant ? extractTextFromAssistant(finalAssistant) : "");
 
   return {
     responseText,
@@ -1444,8 +1678,9 @@ async function runAgentSessionUnlocked(
     profileId: cached.profileId,
     workId: cached.workId,
     ...(completion ? { completion } : {}),
+    ...(blockedEpisode ? { blockedEpisode } : {}),
     ...(cached.pendingWorkTransition ? { workTransition: cached.pendingWorkTransition } : {}),
-    ...(errorMessage ? { errorMessage } : {}),
+    ...(errorMessage ? {errorMessage,...(errorCode?{errorCode}:{})} : {}),
   };
 }
 

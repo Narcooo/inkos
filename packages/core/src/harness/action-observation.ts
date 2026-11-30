@@ -8,7 +8,7 @@ export function actionFailureFacts(error: unknown) {
   while (current && typeof current === "object" && !seen.has(current)) {
     seen.add(current);
     const layer = current as Record<string, unknown>;
-    for (const key of ["code", "resultTool", "stopReason", "attempts", "recovery"]) {
+    for (const key of ["code", "resultTool", "requestedModel", "stopReason", "attempts", "recovery"]) {
       if (detail[key] === undefined && layer[key] !== undefined) detail[key] = layer[key];
     }
     current = layer.cause;
@@ -17,6 +17,7 @@ export function actionFailureFacts(error: unknown) {
     message: error instanceof Error ? error.message : String(error),
     ...(typeof detail.code === "string" ? { code: detail.code } : {}),
     ...(typeof detail.resultTool === "string" ? { resultTool: detail.resultTool } : {}),
+    ...(typeof detail.requestedModel === "string" ? { requestedModel: detail.requestedModel } : {}),
     ...(typeof detail.stopReason === "string" ? { stopReason: detail.stopReason } : {}),
     ...(typeof detail.attempts === "number" && Number.isInteger(detail.attempts) && detail.attempts >= 0
       ? { attempts: detail.attempts } : {}),
@@ -63,7 +64,7 @@ export function actionResultFacts(value: unknown): Record<string, unknown> {
   }
   if (data.delivery !== undefined) facts.delivery = deliveryFacts(data.delivery);
   if (data.artifacts !== undefined) facts.artifacts = artifactAddresses(data.artifacts);
-  for (const key of ["nextRead", "structure", "suggestedActions", "lineage", "measurements", "reviewedReferences", "changedRegion", "comparison", "revisionChanges"]) {
+  for (const key of ["nextRead", "structure", "suggestedActions", "lineage", "measurements", "imageEvidence", "reviewedReferences", "changedRegion", "storyboardPrompts", "editPermission", "comparison", "revisionChanges", "includedSources", "rebuiltChapters", "reusedChapters", "fieldScope", "storyExcerpts"]) {
     if (data[key] !== undefined) facts[key] = data[key];
   }
   if (data.currentState && typeof data.currentState === "object") {
@@ -83,6 +84,7 @@ export function actionObservation(result: ActionResult) {
     ...(result.content && facts.kind !== "work_inspected" ? { content: result.content } : {}),
     artifacts: artifactAddresses(result.artifacts),
     observations: result.observations.map(observationFacts),
+    ...(result.operationReceipts?.length ? {operationReceipts: result.operationReceipts} : {}),
     facts,
   };
 }

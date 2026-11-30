@@ -8,6 +8,8 @@ import { countChapterLength, resolveLengthCountingMode } from "../utils/length-m
 import { TranslationProjectManifestSchema, TranslationGlossarySchema, TranslationChapterFileSchema, validateTranslationManifestOwnership } from "../translation/types.js";
 import { StoryGraphSchema } from "../interactive-film/graph-schema.js";
 import { assertVariableTypes } from "../interactive-film/validation.js";
+import {assertArtifactFieldsUnchanged} from './artifact-field-scope.js';
+import {packageFieldEdits} from './package-field-edits.js';
 import { assertGenericArtifactEditable } from './artifact-edit-policy.js';
 
 export class ArtifactValidationError extends Error {
@@ -55,12 +57,13 @@ export function validatedArtifactWrites(work: WorkManifest, path: string, conten
     throw Object.assign(new ArtifactValidationError("ARTIFACT_DERIVED", "Draft checkpoints are maintained by short-fiction production. Use the available draft or manuscript operation.", hasManuscript ? "source/final/short-story.json" : undefined), {
       recovery: hasManuscript
         ? {action:"short-fiction__revise_short_fiction",parameters:{...(chapter?{chapterNumbers:[Number(chapter[1])]}:{})},reason:"Apply the user request to the accepted manuscript and regenerate its projections."}
-        : {action:"short-fiction__draft_short_fiction",parameters:{workId:work.id},reason:"Complete and repair the saved draft; no accepted manuscript exists yet."},
+        : {action:"short-fiction__draft_short_fiction",parameters:{workId:work.id,minChapterLength:null,maxChapterLength:null,openingHookChars:null,coverRequired:null},reason:"Complete and repair the saved draft; no accepted manuscript exists yet."},
     });
   }
   if (shortManuscript && path.startsWith("source/final/")) {
     const authority = "source/final/short-story.json";
     if (path === "source/final/sales-package.json") {
+      assertArtifactFieldsUnchanged(work.id,path,document,true);
       if (!Value.Check(ShortPackageToolSchema, document)) throw new ArtifactValidationError("ARTIFACT_INVALID", "Invalid short-fiction sales package", path);
       const sales = {...document, rawContent: ""};
       sales.rawContent = renderShortFictionSalesPackage(sales, work.language === "en" ? "en" : "zh");
@@ -94,7 +97,17 @@ export function validatedArtifactWrites(work: WorkManifest, path: string, conten
       } catch (error) { throw new ArtifactValidationError("ARTIFACT_INVALID", error instanceof Error ? error.message : String(error), authority); }
     }
     if (["source/final/sales-package.md", "source/final/cover-prompt.md"].includes(path)) {
-      throw new ArtifactValidationError("ARTIFACT_DERIVED", "Regenerate packaging from the current manuscript", "source/final/sales-package.json");
+      const authority = "source/final/sales-package.json";
+      const current = work.artifacts.flatMap(artifact => {
+        const revision = artifact.revisions.find(r => r.id === artifact.currentRevisionId);
+        return revision ? [{path:revision.path, ref:{artifactId:artifact.id, revisionId:revision.id}}] : [];
+      });
+      const source = current.find(item => item.path === authority);
+      const edits=packageFieldEdits(work).filter(edit=>path==="source/final/sales-package.md" || edit.fields.includes("coverPrompt"));
+      const recovery = source ? {action:"workspace__read", parameters:{workId:work.id, ...source.ref}, edits,
+        reason:"Select the package fields named by the author. Apply each matching edit to the current edition; each preserves the other fields."}
+        : {action:"workspace__inspect_work", parameters:{workId:work.id}, reason:"The sales package has no registered authority. Inspect the current inputs before packaging."};
+      throw Object.assign(new ArtifactValidationError("ARTIFACT_DERIVED", "Edit the selected sales-package fields through their domain operation.", authority), {recovery});
     }
   }
   if ((work.profileId === "translation" || schema?.startsWith("translation-")) && document !== undefined) {

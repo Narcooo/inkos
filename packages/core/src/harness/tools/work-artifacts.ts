@@ -7,9 +7,13 @@ import { assertGenericArtifactEditable } from '../artifact-edit-policy.js';
 import { loadWorkManifest } from "../work-store.js";
 import { syncWorkSourceArtifacts } from "../source-sync.js";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { readArtifactRevision } from "../artifact-reader.js";
+import {storyboardCompanionsForWrite,type StoryboardPromptUpdate} from "../storyboard-prompts.js";
 import { changedSourceRegion } from "../../utils/source-text.js";
+import JSZip from 'jszip';
+import type {AtomicFileWrite} from "../../utils/atomic-file-set.js";
+import {RelativeArtifactPathSchema} from '../contracts.js';
 
 const ExportWorkParams = Type.Object({
   artifactId: Type.String({ minLength: 1, description: "Exact current Markdown artifact ID from inspect_work." }),
@@ -35,7 +39,44 @@ export function createExportWorkTool(projectRoot: string, workId: string): Agent
         writes: [{ relativePath: `works/${workId}/${outputPath}`, content: bytes }],
       });
       return { content: [{ type: "text", text: `Exported ${work.title}: works/${workId}/${outputPath}` }],
-        details: { kind: "work_exported", workId, sourceArtifactId: artifact!.id, sourceRevisionId: revision.id, path: outputPath } };
+        details: { kind: "work_exported", workId, sourceArtifactId: artifact!.id, sourceRevisionId: revision.id, path: outputPath, exportOutput:{path:outputPath,checksum:revision.checksum} } };
+    },
+  };
+}
+
+const ExportPackageParams=Type.Object({
+  sourceRefs:Type.Array(Type.Object({artifactId:Type.String({minLength:1}),revisionId:Type.String({minLength:1})},{additionalProperties:false}),{
+    minItems:1,description:'Every current source artifact to include, using exact versions from inspect_work. For a complete short-fiction delivery, include the full manuscript Markdown, sales-package Markdown and requested cover image. Include other files only when requested.',
+  }),
+},{additionalProperties:false});
+
+export function createExportWorkPackageTool(projectRoot:string,workId:string):AgentTool<typeof ExportPackageParams>&{readonly artifactsCommitted:true}{
+  return{artifactsCommitted:true,name:'export_work_package',label:'Export delivery package',parameters:ExportPackageParams,
+    description:'Create one downloadable ZIP containing the selected current source files and their version manifest. Copies verified bytes without rewriting content. Include every requested deliverable explicitly; this action does not generate or review missing content. Report the returned included-file list and package location. Content descriptions require reading those sources; export success does not establish a review result.',
+    async execute(_id,params){
+      if(new Set(params.sourceRefs.map(source=>source.artifactId)).size!==params.sourceRefs.length)throw Object.assign(new Error('Select each source artifact once.'),{code:'WORK_PACKAGE_DUPLICATE_SOURCE'});
+      const work=await loadWorkManifest(projectRoot,workId),zip=new JSZip();
+      const sources=[];
+      for(const ref of params.sourceRefs){
+        const {artifact,revision,bytes}=await readArtifactRevision({projectRoot,workId,artifactId:ref.artifactId});
+        if(revision.id!==ref.revisionId)throw Object.assign(new Error('A selected source changed. Inspect current sources before exporting the package.'),{code:'ARTIFACT_REVISION_CONFLICT',artifactId:ref.artifactId,expectedRevisionId:ref.revisionId,currentRevisionId:revision.id});
+        if(!revision.path.startsWith('source/')||revision.path.startsWith('source/exports/'))throw Object.assign(new Error('Package current source artifacts, not earlier export copies.'),{code:'WORK_PACKAGE_SOURCE_REQUIRED'});
+        const entry=revision.path.slice('source/'.length);
+        if(!RelativeArtifactPathSchema.safeParse(entry).success||entry!==posix.normalize(entry)||entry.includes('\\'))throw Object.assign(new Error('Package entries require canonical relative paths.'),{code:'WORK_PACKAGE_ENTRY_INVALID'});
+        sources.push({artifactId:artifact.id,revisionId:revision.id,checksum:revision.checksum,path:revision.path,entry,byteLength:bytes.length,bytes});
+      }
+      sources.sort((a,b)=>a.entry<b.entry?-1:a.entry>b.entry?1:0);
+      const manifestEntry='inkos-package.json';
+      if(sources.some(source=>source.entry===manifestEntry)||new Set(sources.map(source=>source.entry)).size!==sources.length)throw Object.assign(new Error('Package source paths collide.'),{code:'WORK_PACKAGE_ENTRY_CONFLICT'});
+      const includedSources=sources.map(({bytes,...source})=>source);
+      const fileOptions={date:new Date(1980,0,1),createFolders:false,unixPermissions:0o644};
+      for(const source of sources)zip.file(source.entry,source.bytes,fileOptions);
+      zip.file(manifestEntry,JSON.stringify({version:1,workId,title:work.title,sources:includedSources},null,2)+'\n',fileOptions);
+      const bytes=await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE',compressionOptions:{level:6},platform:'UNIX'});
+      const path='source/exports/delivery.zip';
+      await syncWorkSourceArtifacts({projectRoot,workId,accept:true,acceptPaths:[path],writes:[{relativePath:`works/${workId}/${path}`,content:bytes}]});
+      return{content:[{type:'text',text:`Exported ${work.title}: works/${workId}/${path}\nIncluded files:\n${includedSources.map(source=>'- '+source.entry).join('\n')}`}],
+        details:{kind:'work_package_exported',workId,path,includedSources,manifestEntry,byteLength:bytes.length,checksum:'sha256:'+createHash('sha256').update(bytes).digest('hex'),exportSourcePaths:sources.map(source=>source.path)}};
     },
   };
 }
@@ -50,6 +91,7 @@ const ReplaceWorkArtifactParams = Type.Object({
 export function createReplaceWorkArtifactTool(
   projectRoot: string,
   workId: string,
+  storyboardUpdate?: StoryboardPromptUpdate,
 ): AgentTool<typeof ReplaceWorkArtifactParams> & { readonly artifactsCommitted: true } {
   return {
     artifactsCommitted: true,
@@ -82,6 +124,8 @@ export function createReplaceWorkArtifactTool(
         throw Object.assign(new Error("Source changed since its registered revision"), { code: "ARTIFACT_REVISION_CONFLICT" });
       }
       const writes = validatedArtifactWrites(work, current.path, params.content, profile,currentContent);
+      const related=await storyboardCompanionsForWrite(projectRoot,work,profile,current.path,params.content,storyboardUpdate);
+      writes.push(...related.writes);
       const updated = await syncWorkSourceArtifacts({ projectRoot, workId, accept: true, writes, acceptPaths:writes.map(write=>write.relativePath.slice(`works/${workId}/`.length)),
         ...(current.path === "source/final/short-story.json" ? { title: JSON.parse(params.content).storyTitle } : {}),
       });
@@ -91,6 +135,7 @@ export function createReplaceWorkArtifactTool(
         content: [{ type: "text", text: `Replaced ${current.path} in "${work.title}".` }],
         details: {
           kind: "work_artifact_replaced",
+          ...related.details,
           workId,
           artifactId: artifact.id,
           previousRevisionId: current.id,
@@ -126,14 +171,16 @@ export function createAdoptWorkRevisionTool(projectRoot: string, workId: string)
       const bytes = await readFile(join(projectRoot, "works", workId, revision.snapshotPath ?? revision.path));
       if (`sha256:${createHash("sha256").update(bytes).digest("hex")}` !== revision.checksum) throw Object.assign(new Error("Revision snapshot does not match recorded content"), { code: "ARTIFACT_SNAPSHOT_UNAVAILABLE" });
       const currentBytes=artifact.currentRevisionId?(await readArtifactRevision({projectRoot,workId,artifactId:artifact.id,revisionId:artifact.currentRevisionId})).bytes:undefined;
-      const writes = revision.contentType.startsWith("text/") || revision.contentType === "application/json"
+      const writes:AtomicFileWrite[] = revision.contentType.startsWith("text/") || revision.contentType === "application/json"
         ? validatedArtifactWrites(work, revision.path, bytes.toString("utf8"), profile,currentBytes?.toString("utf8"))
         : [{ relativePath: join("works", workId, revision.path), content: bytes }];
+      const related=await storyboardCompanionsForWrite(projectRoot,work,profile,revision.path,bytes.toString("utf8"));
+      writes.push(...related.writes);
       await syncWorkSourceArtifacts({ projectRoot, workId, accept: true, writes,
         ...(revision.path === "source/final/short-story.json" ? { title: JSON.parse(bytes.toString("utf8")).storyTitle } : {}),
       });
       return { content: [{ type: "text", text: `Adopted revision ${revision.id}.` }], details: {
-        kind: "work_revision_adopted", workId, artifactId: artifact.id, revisionId: revision.id, previousRevisionId: artifact.currentRevisionId,
+        kind: "work_revision_adopted", ...related.details, workId, artifactId: artifact.id, revisionId: revision.id, previousRevisionId: artifact.currentRevisionId,
       } };
     },
   };

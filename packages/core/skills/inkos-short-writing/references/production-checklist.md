@@ -1,43 +1,55 @@
 # Short-fiction production checklist
 
-## Before writing
+## Plan and write
 
-- Core conflict can sustain a complete short story.
-- Protagonist has an active desire and constrained tactic.
-- Pressure source has a credible interest, fear, or misunderstanding.
-- Opening creates a concrete emotional or practical deficit.
-- Evidence and setup exist before each major reversal.
-- When timestamps or quantities carry decisive evidence, establish one reference timeline and identify what each record measures. Apply any clock offset consistently, then check that every alleged cause still precedes its effect under the same conversion.
-- Ending delivers the promised emotional result and cost.
+- Preserve the author's premise, viewpoint, ending preference and explicit limits. Build one main conflict around what the protagonist wants, what prevents it, and what each choice costs.
+- Give supporting characters their own interests and credible reasons to resist, help or change. Let personality and values emerge through what people do.
+- Establish the causes needed for each important discovery, reversal and payoff. Use recurring objects and evidence consistently; keep track of who knows or possesses what. When the opening establishes a count, follow the same objects through their use and the closing scene. At a handoff, follow the object into the next promised action. Check how the person who will use it can reach it at that time and place, including when the other person is away.
+- When a turning point depends on a character’s status, establish what their everyday actions already imply. Before giving them a new job, role or responsibility, carry the earlier duties, pay or absences into that change. A new opportunity can solve a different problem for someone who already works.
+- Place each discovery, decision and public confrontation in order. When characters act on a warning, deadline or piece of evidence, let them receive it before they use it. Across an overnight shift, resolve “last night” from the day of the later speech.
+- Choose details for their effect on conflict, character, evidence or emotion. Use precise dates, amounts and procedures when the story needs them, not as a substitute for believable scenes.
+- Make the opening a concrete disturbance with a reason to keep reading. Later chapters should connect to what just happened and leave an unresolved choice or consequence.
+- Write complete encounters: an intention meets resistance, someone acts, and the situation changes. Cut repeated explanations rather than the action that makes a turning point credible.
+- Keep paragraphs readable on a phone. Allow variation and breathing room; a short story is not a sequence of slogans or plot summaries.
 
-## During whole-story review
+## Review the finished manuscript
 
-- No scene exists only to explain.
-- Later chapters do not collapse into summary.
-- Chapter transitions preserve causality.
-- Names, facts, objects, and evidence remain consistent.
-- Calculate ages, generations and elapsed years together; a family relationship must be possible on the same timeline as school, work and historical events.
-- Check recurring objects for incompatible locations, holders or uses across the actual scene sequence. Distinguish a contradiction from an ordinary action omitted between scenes. Require added explanation when the omission breaks a decisive cause, character choice or payoff, rather than for every routine movement or technical operation.
-- Mobile paragraphs remain readable without turning prose into fragments.
-- Title and synopsis promise only events the manuscript actually delivers.
+- Read what the current manuscript actually says. A plan proposes a story; it does not prove that an event, detail or emotional effect appears in the finished text. Reference stories inform craft and do not establish facts in the new story.
+- For an unchanged opening, locate the scene or facts it previews. They may occur anywhere in the book. When a revision supplies a retained source and changed sources, compare their actual passages and cite the relevant ones together. Record what changed, what still agrees, or why the change concerns a different event. Use a material finding only for a change in what the reader is being promised.
+- For a claimed contradiction, identify the incompatible current passages and explain why they cannot coexist. Check the surrounding scene and a reasonable compatible reading before calling it a defect. Treat unsupported assumptions and matters requiring external verification as uncertainty.
+- Check continuity of identity, knowledge, possession, event order and consequences. For a life history, connect ages and dated events to the same present. Read prerequisite events in sequence, including later testimony about earlier scenes. Check a proposed repair against all mentions, including the opening and ending. Ordinary off-scene movement need not be dramatized; a missing cause matters when a decisive choice or payoff depends on it.
+- When a deadline drives the conflict, identify the promised act and follow its prerequisites through the scene that fulfills it. Distinguish a latest permissible time from a scheduled instant. Use the time of arrival or handoff to decide whether an early departure met the deadline. An extension changes the clock only for the obligation the characters renegotiate. Carry each overnight transition through the payoff and check later references to the same event.
+- Trace a consequential retelling from the original action to the later speaker. Anchor each scene to its own date and clock time. Compare the time a character first obtains a fact with the first time they rely on it. Use the interval tool for stated dates within one month or a shared week clock; preserve uncertainty where the date is unstated.
+- When the author limits an edit but asks for a whole-story review, verify the protected text and then read the whole current story for continuity and payoff. Report a defect in an untouched chapter with its sources; the edit permission still applies.
+- At a reunion, confrontation or closing meal, check who speaks, whom they address and how they are related from that speaker’s viewpoint. Re-read the earlier scene that establishes the relationship before writing or reviewing the callback.
+- In a decisive line of dialogue, test each absolute or precise claim against the scene it describes. For a claim about a person’s past, look for earlier ordinary actions that require that status. For a retelling, locate the witnessed event and carry over only the time, place and participants the witness actually knows. Read a possible lie or mistake in the context of how the other characters respond.
+- When evidence appears in several forms, identify the act each time phrase refers to. Writing a private note, sending a message about it and receiving a reply are separate events. Compare later testimony with the original scenes. If only their order is established, preserve that order without inventing an interval.
+- When a quantity matters, verify what it measures, who it concerns and the relevant period. Use the available calculation tools when needed, then check that the interpretation agrees with the actual actions. Preserve the difference between an estimate, a bound and an exact statement.
+- Assess whether the title and opening promises are earned, conflict develops through motivated choices, major scenes are complete, and the ending delivers the intended emotional change and cost. Compare relevant craft with supplied original samples when available.
+- Report material defects and consequential uncertainty with source evidence. Keep stylistic alternatives distinct from failures. A concise report is sufficient; do not fill it with generic praise or blanket claims that every fact has been verified.
 
-## Packaging
+## Revise within permission
 
-- For amounts, quantities, timing and responsibility, use the manuscript's final evidence-backed conclusion. Earlier estimates and a character's suspicions are not established outcomes. If a precise number cannot be verified, describe the conflict and payoff without inventing or inflating it.
-- Ground sales claims in scenes actually present. Do not market an unresolved review finding as a proven strength or promise unverified quality. Describe the story's concrete conflict and payoff.
+- When reviewing a proposed repair, read the manuscript that would result if the chapter instructions were followed literally. Place the proposed changes beside the passages that remain. A claim in the plan that a problem is solved needs support in that projected text. Cite both the plan and the source for a material contradiction. Accept a different but supported route to the author's requested result.
+- To repair a chain of timed prerequisites against a protected commitment, use schedule_story_events to work back from the fixed anchor. Identify the promised act and its necessary predecessors in the source, use the actual weekday names when the source gives them, put the promised cutoff in deadlines against the action actually due, and link its prerequisites on the same clock. When an entire prerequisite chain runs late, try shifting its linked events together while preserving the source intervals. Check independent commitments and later references separately. Read the returned deadline margins and check any independent event against the source before assigning chapter changes. A feasible sequence covers only the dependencies you supplied. Preserve independent obligations. Before treating a different handoff or an extension as fulfillment, locate the scene that establishes it.
+- When rereading scenes for a failed repair, locate the actions on which the result depends, including earlier prerequisites, independent commitments and later retellings. Use the fewest original passages that establish these facts. Keep a character's prediction separate from an action the reader has seen.
+- On a fresh plan or a rejected repair, read each cited passage in the current manuscript. Identify what causes the promised result and what merely reports it. For each cited part, describe the fact that will be true after applying the proposed instructions. If its existing wording cannot establish that fact, change the authorized passage or choose a correction it can support. Keep a separate obligation or compatible detail in its own place.
+- Before assigning chapter edits, read the proposed sequence from the beginning through the payoff. Compare the last prerequisite in that sequence with the protected promise. Give a chapter an instruction only if you can point to source words that must change under that shared decision. Leave an already compatible chapter unchanged, including one used as evidence for an edit elsewhere.
 
-## Revision
+- Follow the current author request. Preserve all unselected text, established facts and requested outcomes. Review findings are proposals to check, not additional permission.
+- When two passages date the same action differently, test each date against what must already have happened and what the characters do next. Keep the original scene’s grounded sequence, carry it into later testimony and records, and recheck any dates those edits displace. Making the dates match can still put an authorization after its consequence.
+- Work from the current candidate and its surrounding chapters. Correct the cause of a supported problem while retaining useful scenes and the author's intended effect. When the error is one fact in an existing opening, preserve the surrounding sentences. State only what the scene needs; extra labels, storage positions or movements become new promises that later scenes must honor.
+- Meet the supplied length measurements and replacement budget. Shorten repeated reaction, explanation and transition before cutting necessary dramatic action; expand a missing encounter or consequence rather than padding.
+- When changing a date in dialogue or testimony, use only what the speaker could know at that moment. Read across each replacement into the retained text, including the punctuation that introduces a quotation.
+- Finish the affected utterance, action and chapter transition. Check that the revision still connects to the unchanged story.
 
-- Start from the author's revision request. Preserve the title, conflict, ending and scene functions that the author has not asked to change.
-- Identify affected chapters and a shared correction plan before revising. Keep ages, generations, dates and object transfers consistent across them.
-- Preserve the scenes that establish decisive evidence and meaningful handoffs. Repair the actual causal gap with the smallest sufficient change and carry it through adjacent transitions.
-- Judge the whole manuscript against its creative intent; separately verify the latest requested repairs. Label each finding as an issue, a resolved prior issue, or a neutral observation and give concrete evidence.
+## Package the actual story
 
-## Before submitting chapters
-
-- Match each submitted chapter to its own plan: opening state, scene function, newly discovered information, and final beat. The full outline supplies future context; later investigations, confrontations and revelations must stay in their assigned chapters. Do not replay an already completed investigation in the next chapter.
-- Fit the requested chapter length by choosing the planned scene's essential actions and exchanges. Complete that scene before stopping; a complete chapter does not need to enact the whole story. Remove repeated reasoning or future chapter events before shortening the scene into a synopsis.
-- Read the final paragraph of every submitted chapter. Complete its utterance, action and scene transition; do not submit text that breaks off inside a sentence or dialogue. A continuation hook must be a complete beat.
-- After any output interruption, reconstruct the complete affected chapter from the plan and surrounding chapters; do not carry a truncated excerpt forward as a finished chapter.
-
-- For a scoped revision, first extract binding facts from the unchanged chapters into the revision brief: participant identities, relationships, who owns each decisive document, event order and later consequences. Check the replacement against these facts before submission; do not introduce a new participant role that contradicts a later unchanged scene.
+- Ground the title promise, synopsis and selling points in enacted scenes and the actual ending. Distinguish outcomes from intentions, hopes, invitations and unresolved possibilities.
+- In the synopsis, keep the trigger and its later consequence distinct. Trace who created, held and presented each decisive piece of evidence. When a record shows a transfer, distinguish the owner of the record from the person who supplied the money. Keep only the details needed to understand the pressure, the protagonist’s choice and its payoff; a pitch need not reproduce the evidence inventory.
+- When carrying a time span into the pitch, keep the subject and the action measured by that span. Someone can want an object for years before they see this particular one. When a prop changes hands, distinguish offering it, accepting it and using it. Read the recipient’s next action before describing the outcome.
+- If a pitch lists evidence and gives a total, check which items the manuscript includes in that total. Describe separately any debts, losses or other claims accounted for elsewhere.
+- Strengthen the pitch through the real conflict and payoff. Do not invent a more convenient fact, event or certainty to improve the copy.
+- When a prop carries readable evidence, give the illustrator the exact short inscription supported by the manuscript at the depicted moment, or the lettering the author requested. Keep names, values and units attached to the right person or object. Describe unneeded fields as blank rules or indistinct marks so the artist can show the object without inventing readable entries.
+- When retaining a finished cover, describe the pictured composition from its supplied visual evidence. Preserve which hand or surface holds the key prop, where the title sits relative to the face and whether smaller lettering is visible.
+- Produce the requested type of visual artifact. A mobile book cover needs recognizable genre, conflict and title hierarchy at thumbnail size. Complete requested lettering in the delivered image and inspect the actual pixels before claiming it is ready.

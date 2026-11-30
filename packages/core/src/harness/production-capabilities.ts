@@ -1,3 +1,5 @@
+import type {CoverDrawingMethod} from '../pipeline/short-cover-description.js';
+import type {CheckCreationSources} from '../agent/creation-source-binding.js';
 import { createProfileWorkTools } from "./tools/work-creation.js";
 import {existsSync} from "node:fs";
 import { readdir } from "node:fs/promises";
@@ -54,7 +56,9 @@ import {
   createGenerateStyleGuideTool,
   createWriteChaptersTool,
 } from "./tools/longform-production.js";
+import {createExportPlayableWorldTool} from "./tools/playable-world-export.js";
 import { createExportBookTool } from "./tools/export-book.js";
+import { resolveOperationEvidence } from "./operation-receipts.js";
 import {
   createPatchChapterTextTool,
   createRenameEntityTool,
@@ -67,7 +71,7 @@ import {
   createTranslationRunTool,
   createTranslationRevisionTool,
 } from "./tools/translation.js";
-import { createReplaceWorkArtifactTool, createExportWorkTool } from "./tools/work-artifacts.js";
+import { createReplaceWorkArtifactTool, createExportWorkTool, createExportWorkPackageTool } from "./tools/work-artifacts.js";
 import { createFilmAuthoringTools, filmLLMDepsFromClient } from "../agent/film-authoring-tools.js";
 import {
   createNarrativeForecastCreateTool,
@@ -97,6 +101,9 @@ import { isActionAuthorized } from "./runtime.js";
 import { readArtifactRevision } from "./artifact-reader.js";
 
 export interface ProductionCapabilityEnvironment {
+  readonly coverDrawingMethod?:CoverDrawingMethod;
+  readonly checkCreationSources?: CheckCreationSources;
+  readonly requiredStorySourceQuote?: () => string | null | undefined;
   readonly pipeline: PipelineRunner;
   readonly projectRoot: string;
   readonly sessionId: string;
@@ -123,7 +130,7 @@ export interface ProductionCapabilityEnvironment {
   readonly confirmedCreation?: boolean;
 }
 
-type ProductionAgentTool = AgentTool<any, any> & { readonly artifactsCommitted?: boolean; readonly managesWorkLock?: boolean };
+type ProductionAgentTool = AgentTool<any, any> & { readonly artifactsCommitted?: boolean; readonly managesWorkLock?: boolean; readonly draftSourcePaths?:ReadonlyArray<string> };
 
 function withoutInlineImportSource(tool:ReturnType<typeof createImportChaptersTool>):ProductionAgentTool {
   return {...tool,parameters:Type.Omit(tool.parameters,['sourceText'],{additionalProperties:false})};
@@ -206,7 +213,7 @@ export function createProductionCapabilityRegistry(
     attachmentPaths: environment.attachmentPaths,
   }) : undefined;
   const workspaceTools: ProductionToolAction[] = [
-    ...createProfileWorkTools(environment.projectRoot, registry).map(tool => tool.name === "list_work_profiles" ? readAction(tool) : writeAction(tool)),
+    ...createProfileWorkTools(environment.projectRoot, registry, environment.checkCreationSources).map(tool => tool.name === "list_work_profiles" ? readAction(tool) : writeAction(tool)),
     ...(proposalTool ? [readAction(proposalTool)] : []),
     readAction(createReadTool(environment.projectRoot, {
       scope: "project",
@@ -224,6 +231,7 @@ export function createProductionCapabilityRegistry(
     workspaceTools.push(committedAction(createReplaceWorkArtifactTool(environment.projectRoot, environment.work.id)));
     workspaceTools.push(committedAction(createDeliverWorkArtifactTool(environment.pipeline, environment.projectRoot, environment.work.id)));
     workspaceTools.push(committedAction(createExportWorkTool(environment.projectRoot, environment.work.id)));
+    workspaceTools.push(committedAction(createExportWorkPackageTool(environment.projectRoot, environment.work.id)));
   }
   if (environment.work) workspaceTools.push(...createArtifactMethodTools(environment.pipeline, environment.projectRoot, environment.work.id).map(committedAction));
   if (environment.intentSkillTool) workspaceTools.push(readAction(environment.intentSkillTool));
@@ -299,13 +307,15 @@ export function createProductionCapabilityRegistry(
     ...(environment.work && createBuiltInWorkProfileRegistry(environment.projectRoot).require(environment.work.profileId).capabilityIds.includes("short-fiction") ? [writeAction(createShortFictionReviseTool(environment.pipeline,environment.projectRoot,environment.work.id,{
       defaultSkills:environment.profileSkills?.(environment.work?.profileId ?? "short-fiction"),activeSkills:environment.activeSkills,
     }))] : []),
-    confirmedAction(createShortFictionRunTool(environment.pipeline, environment.projectRoot, {
+    // Free-text authorship uses explicit stages after Work/source creation.
+    // Keep the combined entry point for the confirmed legacy action only.
+    ...(environment.confirmedCreation ? [confirmedAction(createShortFictionRunTool(environment.pipeline, environment.projectRoot, {
       actionPayload: environment.actionPayload,
       activeWorkId: environment.work?.id,
       language: lang,
       defaultSkills: environment.profileSkills?.(environment.work?.profileId ?? "short-fiction"),
       activeSkills: environment.activeSkills,
-    })),
+    }))] : []),
   ]);
   registerToolCapability(registry, "script", "Script creation", [
     ...scopedProduction(createScriptCreationTool(environment.pipeline, environment.projectRoot, {
@@ -352,6 +362,7 @@ export function createProductionCapabilityRegistry(
   const interactiveWorldTools: ProductionToolAction[] = environment.playWorldExists
     ? [
         readAction(createInspectPlayStateTool(environment.projectRoot, interactiveWorldId)),
+        committedAction(createExportPlayableWorldTool(environment.projectRoot,interactiveWorldId)),
         writeAction(createPlayImageTool(environment.projectRoot, interactiveWorldId)),
         writeAction(createPlayEditTool(environment.projectRoot, interactiveWorldId, lang)),
         writeAction(createPlayReviseTool(environment.pipeline, environment.projectRoot, interactiveWorldId, {
@@ -360,6 +371,7 @@ export function createProductionCapabilityRegistry(
           activeSkills: environment.activeSkills,
         })),
         writeAction(createPlayStepTool(environment.pipeline, environment.projectRoot, interactiveWorldId, {
+          choice: environment.actionPayload?.playChoice,
           language: lang,
           defaultSkills: environment.profileSkills?.("interactive-world"),
           activeSkills: environment.activeSkills,
@@ -423,7 +435,10 @@ export function createProductionCapabilityRegistry(
     })),
   ]);
   registerToolCapability(registry, "visual", "Visual assets", environment.work ? [
-    committedAction(createGenerateCoverTool(environment.projectRoot, { actionPayload: environment.actionPayload, activeWorkId: environment.work.id })),
+    committedAction(createGenerateCoverTool(environment.projectRoot, {
+      actionPayload: environment.actionPayload, activeWorkId: environment.work.id,
+      requiredStorySourceQuote: environment.requiredStorySourceQuote, drawingMethod:environment.coverDrawingMethod,
+    })),
   ] : []);
   return registry;
 }
@@ -518,6 +533,7 @@ function toolBackedAction(spec: ProductionToolAction) {
     risk,
     requiresConfirmation,
     managesWorkLock: tool.managesWorkLock,
+    draftSourcePaths: tool.draftSourcePaths,
     parameters: tool.parameters ?? Type.Any(),
     async execute(context: CapabilityExecutionContext, input: unknown): Promise<ActionResult> {
       const before = await loadKnownWork(context.projectRoot, context.work?.id);
@@ -560,6 +576,7 @@ async function normalizeToolResult(
     .map((item) => item.text)
     .join("\n")
     .trim();
+  const images = result.content.filter(item => item.type === 'image');
   const details = result.details;
   const isError = (result as { isError?: boolean }).isError === true;
   const workIds = new Set<string>();
@@ -610,14 +627,17 @@ async function normalizeToolResult(
     }
   }
   if (isError) throw new Error(content || "Capability tool execution failed.");
-  const observations = extractObservations(details);
+  const {observations,operationReceipts} = await resolveOperationEvidence(context.projectRoot, details, extractObservations(details));
   return ActionResultSchema.parse({
     status: "success",
     summary,
     ...(content ? { content } : {}),
+    ...(images.length ? {images} : {}),
     artifacts,
     observations,
-    ...(details === undefined ? {} : { data: details }),
+    ...(operationReceipts.length ? {operationReceipts} : {}),
+    ...(details === undefined ? {} : { data: details && typeof details==='object' && 'observations' in details
+      ? {...details,observations}:details }),
   });
 }
 

@@ -1,11 +1,12 @@
 import { withWorkMutationScope, runInWorkMutationQueue } from "../utils/work-mutation-scope.js";
 import { StateManager } from "../state/manager.js";
+import {withArtifactFieldScope} from "./artifact-field-scope.js";
 import { withExecutionEvidence } from "./execution-evidence.js";
 import { actionFailureFacts } from "./action-observation.js";
 import { randomUUID } from "node:crypto";
 import {
   HARNESS_VERSION,
-  type ActionResult,
+  type ActionResult, type ArtifactFieldScope,
   type CreativeEpisode,
   type WorkManifest,
   type WorkProfile,
@@ -87,6 +88,7 @@ export class CreativeHarnessRuntime {
     readonly actionId: string;
     readonly parameters: unknown;
     readonly source: ActionRequestSource;
+    readonly fieldScope?: ArtifactFieldScope;
     readonly confirmed?: boolean;
     readonly signal?: AbortSignal;
     readonly onUpdate?: (partialResult: unknown) => void;
@@ -130,7 +132,7 @@ export class CreativeHarnessRuntime {
             this.episodes.append(event);
           },
         };
-        return withExecutionEvidence((type, payload) => {
+        return withArtifactFieldScope(this.projectRoot, action.risk==="read" ? undefined : input.fieldScope, () => withExecutionEvidence((type, payload) => {
           if (type === "work-artifacts-synced" && typeof payload.workId === "string") {
             actionWorkId = payload.workId;
             if (!this.episodes.requireEpisode(input.handle.episode.id).workId) this.episodes.bindWork(input.handle.episode.id, actionWorkId);
@@ -144,7 +146,8 @@ export class CreativeHarnessRuntime {
           action.id,
           context,
           input.parameters,
-        ), input.handle.profile, input.handle.work, input.handle.authorRequest, input.handle.baselineWork);
+        ), input.handle.profile, input.handle.work, input.handle.authorRequest, input.handle.baselineWork,
+          type => this.episodes.listEvents(input.handle.episode.id, type).map(event => event.payload)));
       };
       const result = action.risk === "read" || !input.handle.work || action.managesWorkLock
         ? await invoke()

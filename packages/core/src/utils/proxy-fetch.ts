@@ -30,7 +30,9 @@ export function buildProxyFetchInit(
   if (!proxyUrl) return init;
   return {
     ...init,
-    dispatcher: new ProxyAgent(proxyUrl),
+    // Node's fetch declarations describe its bundled Undici version. The agent
+    // adapts both dispatch handler APIs, exercised by the HTTP CONNECT miniflow.
+    dispatcher: new ProxyAgent(proxyUrl) as unknown as FetchInitWithDispatcher["dispatcher"],
   };
 }
 

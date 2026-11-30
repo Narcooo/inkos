@@ -1,5 +1,7 @@
 import { z } from "zod";
+import { PlayChoiceSchema } from "./action-envelope.js";
 import { PlayModeSchema, SessionKindSchema, type PlayMode, type SessionKind } from "./session.js";
+import {RequestDeliveryStateSchema} from '../harness/contracts.js';
 export type { SessionKind };
 export type { PlayMode };
 
@@ -49,6 +51,7 @@ export const RequestStartedEventSchema = BaseEventSchema.extend({
   profileId: z.string().min(1).optional(),
   workId: z.string().min(1).nullable().optional(),
   input: z.string(),
+  playChoice: PlayChoiceSchema.optional(),
 });
 
 export const RequestCommittedEventSchema = BaseEventSchema.extend({
@@ -58,8 +61,13 @@ export const RequestCommittedEventSchema = BaseEventSchema.extend({
 
 export const RequestFailedEventSchema = BaseEventSchema.extend({
   type: z.literal("request_failed"),
+  errorCode:z.string().optional(),
   requestId: z.string().min(1),
   error: z.string(),
+});
+
+export const RequestDeliveryEventSchema=BaseEventSchema.extend({
+  type:z.literal('request_delivery'),requestId:z.string().min(1),state:RequestDeliveryStateSchema,
 });
 
 export const MessageEventSchema = BaseEventSchema.extend({
@@ -94,6 +102,7 @@ export const TranscriptEventSchema = z.discriminatedUnion("type", [
   RequestStartedEventSchema,
   RequestCommittedEventSchema,
   RequestFailedEventSchema,
+  RequestDeliveryEventSchema,
   MessageEventSchema,
 ]);
 
