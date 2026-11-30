@@ -410,7 +410,7 @@ Play 维护一个可持续推进的世界状态：角色、地点、物品、证
 
 ### 同人创作
 
-`inkos fanfic init --from source.txt --mode canon` 从原作素材创建同人书。支持四种模式：canon（正典延续）、au（架空世界）、ooc（性格重塑）、cp（CP 向）。内置正典导入器、同人专属审计维度和信息边界管控——确保设定不矛盾。
+`inkos fanfic init --from source.txt --mode canon` 从原作素材创建同人书。支持四种模式：canon（正典延续）、au（架空世界）、ooc（性格重塑）、cp（CP 向）。由类型化正典导入器与同人 Skill 保留原作事实与信息边界。
 
 ### 多模型路由
 
@@ -575,7 +575,6 @@ Studio 里的「开放世界」和「分支互动」是交互式创作入口。�
 | `inkos book update [id]`                    | 修改书设置（`--chapter-words`、`--target-chapters`、`--status`）                                    |
 | `inkos book list`                           | 列出所有书籍                                                                                     |
 | `inkos book delete <id>`                    | 删除书籍及全部数据（`--force` 跳过确认）                                                                  |
-| `inkos genre list/show/copy/create`         | 查看、复制、创建题材                                                                                 |
 | `inkos write next [id]`                     | 完整管线写下一章（`--words` 覆盖字数，`--count` 连写，`-q` 静默模式）                                            |
 | `inkos write rewrite [id] <n>`              | 重写第 N 章（恢复状态快照，`--force` 跳过确认，`--words` 覆盖字数）                                              |
 | `inkos revise [id] [n]`                     | 修订指定章节                                                                                     |
