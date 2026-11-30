@@ -7,7 +7,7 @@ import { join, dirname, relative } from "node:path";
 import { StoryGraphSchema, type StoryGraph } from "./graph-schema.js";
 import { assertVariableTypes, assertDisplayText } from "./validation.js";
 import { z } from "zod";
-import { applyStoryGraphDelta, type StoryGraphDelta } from "./delta.js";
+import { applyParsedStoryGraphDelta, StoryGraphDeltaSchema } from "./delta.js";
 import { loadStoryGraph, storyGraphPath } from "./graph-store.js";
 import { loadWorkManifest } from "../harness/work-store.js";
 import { syncWorkSourceArtifacts } from "../harness/source-sync.js";
@@ -115,12 +115,17 @@ async function prepareChoicePermission(root: string, projectId: string, propose:
 export async function applyGraphDelta(params: {
   projectRoot: string;
   projectId: string;
-  delta: StoryGraphDelta;
+  delta: unknown;
   expectedNode?: ReturnType<typeof nodeAuthoringInputs>;
   phase?: AuthoringState["phase"];
 }): Promise<{ graph: StoryGraph; rev: number }> {
-  const choicePermission = params.delta.nodes && await prepareChoicePermission(params.projectRoot, params.projectId,
-    graph => applyStoryGraphDelta({graph, delta: params.delta}));
+  const parsed = StoryGraphDeltaSchema.safeParse(params.delta);
+  if (!parsed.success) {
+    throw Object.assign(new Error(parsed.error.message, { cause: parsed.error }), { code: "INVALID_STORY_GRAPH_DELTA" });
+  }
+  const delta = parsed.data;
+  const choicePermission = delta.nodes && await prepareChoicePermission(params.projectRoot, params.projectId,
+    graph => applyParsedStoryGraphDelta(graph, delta));
   return withProjectLock(params.projectRoot, params.projectId, async () => {
     let title=params.projectId;
     try {title=(await loadWorkManifest(params.projectRoot,params.projectId)).title;}
@@ -135,13 +140,13 @@ export async function applyGraphDelta(params: {
 
     // Snapshot the pre-apply graph under the current rev so revert(rev) restores it.
     // Note: no snapshot is written for the latest rev — the live graph file IS the latest rev.
-    const graph = applyStoryGraphDelta({ graph: current, delta: params.delta });
+    const graph = applyParsedStoryGraphDelta(current, delta);
     choicePermission?.(current, graph);
     assertVariableTypes(graph);
     // Validate submitted text while allowing legacy findings to be corrected
     // incrementally. Export validation checks the complete graph.
-    assertDisplayText({...graph,title:'',nodes:params.delta.nodes?.upsert??[],
-      endings:params.delta.endings?.upsert??[],characters:params.delta.characters?.upsert??[]});
+    assertDisplayText({...graph,title:'',nodes:delta.nodes?.upsert??[],
+      endings:delta.endings?.upsert??[],characters:delta.characters?.upsert??[]});
 
     const nextRev = state.rev + 1;
     const nextState: AuthoringState = { phase: params.phase ?? state.phase, rev: nextRev, phaseRevs: state.phaseRevs };

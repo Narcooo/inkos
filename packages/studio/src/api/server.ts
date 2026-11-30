@@ -6571,8 +6571,15 @@ export function createStudioServer(initialConfig: ProjectConfig, root: string, o
       return c.json({ error: { code: "INVALID_ID", message: `invalid project id: ${id}` } }, 400);
     }
     const { delta } = await c.req.json<{ delta: unknown }>();
-    const { graph, rev } = await applyGraphDelta({ projectRoot: root, projectId: id, delta: delta as never });
-    return c.json({ rev, graph });
+    try {
+      const { graph, rev } = await applyGraphDelta({ projectRoot: root, projectId: id, delta });
+      return c.json({ rev, graph });
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "INVALID_STORY_GRAPH_DELTA") {
+        return c.json({ error: { code: error.code, message: error.message } }, 400);
+      }
+      throw error;
+    }
   });
 
   app.get("/api/v1/projects/:id/story-graph", async (c) => {

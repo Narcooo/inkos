@@ -46,9 +46,10 @@ export function applyStoryGraphDelta(params: {
   graph: StoryGraph;
   delta: StoryGraphDelta;
 }): StoryGraph {
-  const graph = StoryGraphSchema.parse(params.graph);
-  const delta = StoryGraphDeltaSchema.parse(params.delta);
+  return applyParsedStoryGraphDelta(StoryGraphSchema.parse(params.graph), StoryGraphDeltaSchema.parse(params.delta));
+}
 
+export function applyParsedStoryGraphDelta(graph: StoryGraph, delta: StoryGraphDelta): StoryGraph {
   const worldAnchor = delta.worldAnchor
     ? WorldAnchorSchema.parse({ ...(graph.worldAnchor ?? {}), ...delta.worldAnchor })
     : graph.worldAnchor;
