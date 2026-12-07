@@ -89,7 +89,7 @@ export function splitChapters(
     const content = contentLines.join("\n").trim();
 
     result.push({
-      title: chapter.title || inferFallbackTitle(lines[chapter.startLine] ?? "", i + 1),
+      title: chapter.title || inferFallbackTitle(lines[chapter.startLine] ?? "", chapter.number ?? i + 1),
       content,
     });
   }
