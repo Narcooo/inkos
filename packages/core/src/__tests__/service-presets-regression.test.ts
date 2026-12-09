@@ -53,6 +53,7 @@ describe("service-presets regression", () => {
     it("returns endpoint registry models for minimax", async () => {
       const models = await listModelsForService("minimax");
       expect(models.length).toBeGreaterThanOrEqual(7);
+      expect(models.some((m) => m.id === "MiniMax-M4")).toBe(true);
       expect(models.some((m) => m.id === "MiniMax-M3")).toBe(true);
       expect(models.some((m) => m.id === "MiniMax-M2.7")).toBe(true);
     });
