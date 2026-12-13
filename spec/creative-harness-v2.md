@@ -240,26 +240,6 @@ Malformed structured results receive bounded schema feedback with field paths,
 expected and received types, and native JSON container instructions when needed.
 The host does not rewrite malformed prose into a passing result.
 
-## Verification recorded on 2026-09-25
+## Verification
 
-This section records that historical candidate. Current design alignment,
-evidence boundaries and the next acceptance goals are maintained in
-[the 2026-10-12 progress review](../docs/harness-result-first-redesign.md#20-目标与进度审查2026-10-12).
-
-The frozen `delivery-verification-2026-09-25` candidate has source digest
-`7fe5443820cf7e566c68765ce9f3d86ca6820c76d7fdb5b5874d52d011456232`.
-Its 758 source files match implementation commit `7e60e13`. Subsequent Windows
-integration fixes normalize artifact identities before deduplication and scope
-checks, and close cached test sessions before deleting their temporary projects.
-The frozen candidate remains unchanged; its real-model evidence describes that
-baseline, while GitHub CI checks the current integration commit.
-
-- Node 22 and Node 24 each passed 1,093 checks: Core 701, Studio 304, CLI 88.
-- Fresh installation matched all 1,779 packaged production files.
-- Configured migration preserved the legacy files and chapter content.
-
-Full real-model acceptance for all 13 creative types on this same frozen
-candidate remains in progress. Earlier candidates' completed journeys do not
-count as this candidate's acceptance. Content, cover, and market acceptance
-remain separate from the engineering checks above. Merging this implementation
-does not assert that stable-release acceptance has completed.
+Use the [delivery criteria and failure cases](../docs/harness-result-first-redesign.md) to evaluate a frozen candidate. Report execution, content review, cover quality and market outcomes separately. The [September candidate record](https://github.com/Narcooo/inkos/blob/21bc2d2a9cde9cdbb31a40b970cd96229d35cf71/spec/creative-harness-v2.md#L243-L265) identifies the exact source digest, installation and migration checks, and outstanding real-model coverage for that build.
