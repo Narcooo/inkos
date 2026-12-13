@@ -157,4 +157,23 @@ describe("splitChapters", () => {
       "public support and donations to carry out its mission.",
     ].join("\n"));
   });
+
+  it("uses the heading number, not the result index, for untitled fallback titles", () => {
+    const input = [
+      "Chapter 7",
+      "",
+      "The harbor bells rang before dawn.",
+      "",
+      "Chapter 9",
+      "",
+      "Mara followed the last lantern into the mist.",
+    ].join("\n");
+
+    const chapters = splitChapters(input);
+
+    expect(chapters).toHaveLength(2);
+    expect(chapters[0]?.title).toBe("Chapter 7");
+    expect(chapters[1]?.title).toBe("Chapter 9");
+  });
+
 });
