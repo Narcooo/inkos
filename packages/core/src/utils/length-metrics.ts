@@ -19,7 +19,7 @@ export function countChapterLength(
   const normalized = stripMarkdownMetadata(content);
 
   if (countingMode === "en_words") {
-    const words = normalized.match(/[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?/g);
+    const words = normalized.match(/[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?/g);
     return words?.length ?? 0;
   }
 

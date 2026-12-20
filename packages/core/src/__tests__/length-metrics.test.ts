@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  assertChapterLength,
   buildLengthSpec,
   countChapterLength,
   defaultChapterLength,
@@ -12,6 +13,16 @@ describe("length metrics", () => {
 
   it("counts English chapter length using en_words", () => {
     expect(countChapterLength("He looked at the sky.", "en_words")).toBe(5);
+  });
+
+  it("applies the same English word limit to straight and curly apostrophes", () => {
+    const spec = buildLengthSpec(5, "en", { maxChapterLength: 5 });
+    for (const prose of ["I can't turn back now.", "I can’t turn back now."]) {
+      expect(() => assertChapterLength(prose, spec)).not.toThrow();
+    }
+    expect(() => assertChapterLength("I can’t turn back just now.", spec)).toThrow(
+      /CHAPTER_LENGTH_OUT_OF_RANGE/,
+    );
   });
 
   it("defaults chapter length to the language-native unit", () => {
