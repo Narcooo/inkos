@@ -1,7 +1,7 @@
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createAndPersistBookSession,
   createInitialWorkManifestWrite,
@@ -51,6 +51,40 @@ describe("Studio API mini-flows", () => {
     ]);
     expect((await save({temperature:0})).status).toBe(200);
     expect(JSON.parse(await readFile(join(root,"inkos.json"),"utf8")).llm.temperature).toBe(0);
+  });
+
+  it("rejects a bad TrustedRouter key even though its model list is public", async () => {
+    const requests: Array<{ url: string; authorization: string | null }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const authorization = new Headers(init?.headers).get("authorization");
+      requests.push({ url: String(input), authorization });
+      if (String(input).endsWith("/v1/key")) {
+        return authorization === "Bearer good-key" ? Response.json({ data: {} }) : new Response("bad key", { status: 401 });
+      }
+      return Response.json({ data: [{ id: "trustedrouter/auto" }, { id: "z-ai/glm-5.4" }] });
+    }));
+    try {
+      const app = createStudioServer({} as never, root);
+      const test = (apiKey: string) => app.request("/api/v1/services/trustedrouter/test", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ apiKey }),
+      });
+
+      const rejected = await test("wrong-key");
+      expect(rejected.status).toBe(400);
+      expect((await rejected.json() as { error: string }).error).toContain("401");
+      expect(requests.map((request) => request.url)).toEqual(["https://api.trustedrouter.com/v1/key"]);
+
+      requests.length = 0;
+      expect(await (await test("good-key")).json()).toMatchObject({
+        ok: true, modelCount: 2, selectedModel: "trustedrouter/auto",
+      });
+      expect(requests).toEqual([
+        { url: "https://api.trustedrouter.com/v1/key", authorization: "Bearer good-key" },
+        { url: "https://api.trustedrouter.com/v1/models?output_modalities=text&view=compact", authorization: null },
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("protects local API reads and mutations from untrusted browser origins while preserving native and proxy requests", async () => {

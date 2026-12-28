@@ -27,6 +27,11 @@ const SERVICE_QUICK_LINKS: Record<string, ReadonlyArray<{ zh: string; en: string
     { zh: "模型", en: "Models", href: "https://openrouter.ai/models" },
     { zh: "文档", en: "Docs", href: "https://openrouter.ai/docs/api-reference/overview" },
   ],
+  trustedrouter: [
+    { zh: "API Keys", en: "API Keys", href: "https://trustedrouter.com/console/api-keys?utm_source=inkos" },
+    { zh: "模型", en: "Models", href: "https://trustedrouter.com/models?utm_source=inkos" },
+    { zh: "文档", en: "Docs", href: "https://trustedrouter.com/docs?utm_source=inkos" },
+  ],
 };
 
 export function getServiceQuickLinks(serviceId: string): ReadonlyArray<ServiceQuickLink> {

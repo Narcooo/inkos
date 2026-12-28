@@ -1,4 +1,5 @@
 import { fetchWithProxy } from "../../utils/proxy-fetch.js";
+import { getAllEndpoints } from "./index.js";
 
 /**
  * 通用 OpenAI 兼容 /models 探针。
@@ -11,6 +12,13 @@ export interface ProbedModel {
   readonly contextWindow: number;
 }
 
+/** 某个 baseUrl 的模型清单请求。清单公开的服务用自己的地址，并且不带 apikey。 */
+export function resolveModelsRequest(baseUrl: string): { readonly url: string; readonly sendKey: boolean } {
+  const base = baseUrl.replace(/\/$/, "");
+  const publicUrl = getAllEndpoints().find((ep) => ep.publicModelsUrl && ep.baseUrl === base)?.publicModelsUrl;
+  return publicUrl ? { url: publicUrl, sendKey: false } : { url: `${base}/models`, sendKey: true };
+}
+
 export async function probeModelsFromUpstream(
   baseUrl: string,
   apiKey: string,
@@ -18,9 +26,9 @@ export async function probeModelsFromUpstream(
 ): Promise<ReadonlyArray<ProbedModel>> {
   if (!baseUrl) return [];
   try {
-    const modelsUrl = baseUrl.replace(/\/$/, "") + "/models";
-    const res = await fetchWithProxy(modelsUrl, {
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+    const request = resolveModelsRequest(baseUrl);
+    const res = await fetchWithProxy(request.url, {
+      headers: apiKey && request.sendKey ? { Authorization: `Bearer ${apiKey}` } : {},
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return [];

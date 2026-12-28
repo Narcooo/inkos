@@ -1095,6 +1095,20 @@ it("binds each role's output and context limits independently of role order on a
 });
 
 describe("createLLMClient with providers lookup", () => {
+  it("只对 TrustedRouter 自己的地址带应用名，用户配置的请求头优先", async () => {
+    const { createLLMClient } = await import("../llm/provider.js");
+    const { LLMConfigSchema } = await import("../models/project.js");
+    const headersFor = (overrides: Record<string, unknown>) => createLLMClient(LLMConfigSchema.parse({
+      provider: "openai", service: "trustedrouter", model: "trustedrouter/auto", apiKey: "sk-tr-test",
+      baseUrl: "https://api.trustedrouter.com/v1", ...overrides,
+    }))._piModel?.headers;
+
+    expect(headersFor({})).toEqual({ "X-Title": "InkOS" });
+    expect(headersFor({ headers: { "X-Title": "mine" } })).toEqual({ "X-Title": "mine" });
+    expect(headersFor({ baseUrl: "https://proxy.example/v1" })).toBeUndefined();
+    expect(headersFor({ service: "openrouter", baseUrl: "https://openrouter.ai/api/v1" })).toBeUndefined();
+  });
+
   it("anthropic + claude-sonnet-4-6 拿到 modelCard 的 maxOutput (64000)，不是未知模型兜底", async () => {
     const { createLLMClient } = await import("../llm/provider.js");
     const { LLMConfigSchema } = await import("../models/project.js");

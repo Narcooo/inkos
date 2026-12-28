@@ -78,6 +78,12 @@ export interface InkosEndpoint {
   readonly baseUrl: string;
   /** /models 接口的 baseUrl 跟主 baseUrl path 不同时（如百炼 dashscope） */
   readonly modelsBaseUrl?: string;
+  /** 公开模型清单的完整地址。设置后直接读它，不带 apikey */
+  readonly publicModelsUrl?: string;
+  /** 清单公开的服务不能靠 /models 判断 apikey，用这个地址验证（401 / 403 = 无效） */
+  readonly keyCheckUrl?: string;
+  /** 每次模型请求都带的固定请求头；用户配置的同名请求头优先 */
+  readonly headers?: Readonly<Record<string, string>>;
 
   /** apikey 两步验证时发 chat hello 用的模型 id */
   readonly checkModel?: string;

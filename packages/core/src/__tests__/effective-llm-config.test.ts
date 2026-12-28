@@ -463,6 +463,45 @@ describe("resolveEffectiveLLMConfig", () => {
     expect(result.llm.model).toBe("openrouter/auto");
   });
 
+  it("trustedrouter 透传 bank 未收录的 defaultModel", async () => {
+    await writeProject({
+      configSource: "studio",
+      service: "trustedrouter",
+      services: [{ service: "trustedrouter" }],
+      defaultModel: "moonshotai/kimi-k3",
+    });
+    await writeSecrets({ trustedrouter: { apiKey: "sk-tr" } });
+
+    const result = await resolveEffectiveLLMConfig({
+      consumer: "studio",
+      projectRoot: root,
+      envLayers: { global: {}, project: {}, process: {} },
+      requireApiKey: true,
+    });
+
+    expect(result.llm.service).toBe("trustedrouter");
+    expect(result.llm.baseUrl).toBe("https://api.trustedrouter.com/v1");
+    expect(result.llm.model).toBe("moonshotai/kimi-k3");
+  });
+
+  it("trustedrouter 完全没配模型时回退到自动路由", async () => {
+    await writeProject({
+      configSource: "studio",
+      service: "trustedrouter",
+      services: [{ service: "trustedrouter" }],
+    });
+    await writeSecrets({ trustedrouter: { apiKey: "sk-tr" } });
+
+    const result = await resolveEffectiveLLMConfig({
+      consumer: "studio",
+      projectRoot: root,
+      envLayers: { global: {}, project: {}, process: {} },
+      requireApiKey: true,
+    });
+
+    expect(result.llm.model).toBe("trustedrouter/auto");
+  });
+
   it("CLI env 指向 Ollama 时允许用户本地安装的动态模型", async () => {
     await writeProject({
       configSource: "studio",

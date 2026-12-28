@@ -1,4 +1,5 @@
 import { getEndpoint } from "./index.js";
+import { resolveModelsRequest } from "./probe.js";
 import { resolveServiceModelsBaseUrl } from "../service-presets.js";
 import { fetchWithProxy } from "../../utils/proxy-fetch.js";
 import type { LLMApiFormat } from "../api-format.js";
@@ -36,9 +37,9 @@ async function probe(
     return { ok: false, models: 0, error: "无 baseUrl 可探测（custom / newapi / higress 需要用户填）" };
   }
   try {
-    const url = probeBaseUrl.replace(/\/$/, "") + "/models";
-    const res = await fetchWithProxy(url, {
-      headers: { Authorization: `Bearer ${apiKey}` },
+    const request = resolveModelsRequest(probeBaseUrl);
+    const res = await fetchWithProxy(request.url, {
+      headers: request.sendKey ? { Authorization: `Bearer ${apiKey}` } : {},
       signal: AbortSignal.timeout(10_000),
     }, proxyUrl);
     if (!res.ok) {

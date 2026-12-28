@@ -18,7 +18,7 @@ describe("InkosEndpoint.group", () => {
       "volcengine", "wenxin", "xiaomimimo", "zeroone", "zhipu",
     ].sort());
     expect(byGroup("aggregator")).toEqual([
-      "kkaiapi", "newapi", "openrouter", "siliconcloud",
+      "kkaiapi", "newapi", "openrouter", "siliconcloud", "trustedrouter",
     ].sort());
     expect(byGroup("local")).toEqual(["githubCopilot", "lmstudio", "ollama"].sort());
     expect(byGroup("codingPlan")).toEqual([

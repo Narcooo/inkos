@@ -2,7 +2,7 @@ import { Command } from "commander";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { findProjectRoot, log, logError, GLOBAL_ENV_PATH } from "../utils.js";
-import { fetchWithProxy } from "@actalk/inkos-core";
+import { fetchWithProxy, resolveModelsRequest } from "@actalk/inkos-core";
 import {
   ensureNodeRuntimePinFiles,
   evaluateNodeRuntimeSupport,
@@ -91,10 +91,10 @@ async function fetchDoctorModels(
   apiKey: string,
   proxyUrl?: string,
 ): Promise<Array<{ id: string; name: string }>> {
-  const modelsUrl = modelsBaseUrl.replace(/\/$/, "") + "/models";
+  const request = resolveModelsRequest(modelsBaseUrl);
   try {
-    const res = await fetchWithProxy(modelsUrl, {
-      headers: { Authorization: `Bearer ${apiKey}` },
+    const res = await fetchWithProxy(request.url, {
+      headers: request.sendKey ? { Authorization: `Bearer ${apiKey}` } : {},
       signal: AbortSignal.timeout(10_000),
     }, proxyUrl);
     if (!res.ok) return [];
