@@ -374,7 +374,8 @@ export function createLLMClient(config: LLMConfig): LLMClient {
 
   const piApi = resolvePiApi(serviceName, config.apiFormat, (inkosProvider?.api ?? preset?.api) as PiApi) as PiApi;
   const baseUrl = config.baseUrl || inkosProvider?.baseUrl || preset?.baseUrl || "";
-  const extraHeaders = sanitizeHttpHeaders(config.headers ?? parseEnvHeaders());
+  const endpointHeaders = baseUrl.replace(/\/$/, "") === inkosProvider?.baseUrl ? inkosProvider?.headers : undefined;
+  const extraHeaders = sanitizeHttpHeaders({ ...endpointHeaders, ...(config.headers ?? parseEnvHeaders()) });
   const compat = piApi === "openai-completions"
     ? resolveChatCompat(inkosProvider?.compat)
     : undefined;

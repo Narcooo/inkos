@@ -44,6 +44,7 @@ import {
   isApiKeyOptionalForEndpoint,
   getAllEndpoints,
   probeModelsFromUpstream,
+  resolveModelsRequest,
   fetchWithProxy,
   chatCompletion,
   runWorkerAgent,
@@ -309,7 +310,7 @@ function compareServiceListItems(
   left: { readonly service: string },
   right: { readonly service: string },
 ): number {
-  const priority = ["kkaiapi", "openrouter", "newapi", "siliconcloud"];
+  const priority = ["kkaiapi", "openrouter", "trustedrouter", "newapi", "siliconcloud"];
   const leftPriority = priority.indexOf(left.service);
   const rightPriority = priority.indexOf(right.service);
   if (leftPriority !== -1 || rightPriority !== -1) {
@@ -2256,12 +2257,18 @@ async function fetchModelsFromServiceBaseUrl(
   const modelsBaseUrl = isCustomServiceId(serviceId)
     ? baseUrl
     : endpoint?.modelsBaseUrl ?? (endpoint ? baseUrl : resolveServiceModelsBaseUrl(serviceId) ?? baseUrl);
-  const modelsUrl = modelsBaseUrl.replace(/\/$/, "") + "/models";
+  const modelsRequest = resolveModelsRequest(modelsBaseUrl);
   try {
-    const res = await fetchWithProxy(modelsUrl, {
-      headers: buildBearerAuthHeaders(apiKey, lang),
+    const fetchService = (url: string, sendKey: boolean) => fetchWithProxy(url, {
+      headers: sendKey ? buildBearerAuthHeaders(apiKey, lang) : {},
       signal: AbortSignal.timeout(SERVICE_MODELS_PROBE_TIMEOUT_MS),
     }, proxyUrl);
+    // A public model list answers any key, so ask the service about the key itself first.
+    const keyCheck = !modelsRequest.sendKey && endpoint?.keyCheckUrl
+      ? await fetchService(endpoint.keyCheckUrl, true)
+      : undefined;
+    const keyRejected = keyCheck?.status === 401 || keyCheck?.status === 403;
+    const res = keyCheck && keyRejected ? keyCheck : await fetchService(modelsRequest.url, modelsRequest.sendKey);
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       return {

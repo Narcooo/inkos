@@ -401,7 +401,7 @@ export {
   type CoverProviderPreset,
 } from "./llm/cover-providers.js";
 export { getAllEndpoints, getEndpoint, type InkosEndpoint, type InkosModel, type EndpointGroup } from "./llm/providers/index.js";
-export { probeModelsFromUpstream, type ProbedModel } from "./llm/providers/probe.js";
+export { probeModelsFromUpstream, resolveModelsRequest, type ProbedModel } from "./llm/providers/probe.js";
 
 // Agents
 export * from "./agents/short-drama.js";

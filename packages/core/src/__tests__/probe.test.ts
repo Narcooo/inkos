@@ -66,6 +66,21 @@ describe("probeModelsFromUpstream", () => {
     );
   });
 
+  it("TrustedRouter 读公开的文本模型清单，不带 apikey", async () => {
+    (globalThis.fetch as any).mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: [{ id: "trustedrouter/auto" }] }),
+    });
+
+    const result = await probeModelsFromUpstream("https://api.trustedrouter.com/v1/", "sk-tr-test");
+
+    expect(result).toEqual([{ id: "trustedrouter/auto", name: "trustedrouter/auto", contextWindow: 0 }]);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "https://api.trustedrouter.com/v1/models?output_modalities=text&view=compact",
+      expect.objectContaining({ headers: {} }),
+    );
+  });
+
   it("过滤掉 id 非字符串的 entry", async () => {
     (globalThis.fetch as any).mockResolvedValue({
       ok: true,
